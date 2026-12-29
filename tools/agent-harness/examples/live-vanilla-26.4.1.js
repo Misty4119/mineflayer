@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
+const { createReadStream } = require('node:fs')
 const fs = require('node:fs/promises')
 const net = require('node:net')
 const os = require('node:os')
@@ -12,6 +13,7 @@ const { AgentHarnessManager } = require('../manager')
 
 const SERVER_DIRECTORY = 'F:\\Mineflayer-Development\\servers\\vanilla-26.4.1'
 const SERVER_JAR = path.join(SERVER_DIRECTORY, 'server-26.4.1.jar')
+const EXPECTED_SERVER_JAR_SHA1 = '20079a472e74225dc17f924ae69eb7710b372f58'
 const REQUIRED_TASK_ROOT = 'F:\\Mineflayer-Development\\rc2'
 const REPOSITORY_ROOT = path.resolve(__dirname, '../../..')
 const TASK_ROOT = path.resolve(REPOSITORY_ROOT, '..', '..')
@@ -138,6 +140,23 @@ async function verifyRegularFile (target) {
   if (!isPathWithin(canonicalTaskRoot, absolute)) throw new Error(`Runtime file escaped the canonical task root: ${absolute}`)
   await ensureSafeDirectory(path.dirname(absolute))
   return inspectRegularFile(absolute, canonicalTaskRoot)
+}
+
+async function hashRegularFileSha1 (target, root) {
+  const before = await inspectRegularFile(target, root)
+  const hash = crypto.createHash('sha1')
+  const stream = createReadStream(target, { flags: 'r' })
+  for await (const chunk of stream) hash.update(chunk)
+  const after = await inspectRegularFile(target, root)
+  if (
+    before.stat.size !== after.stat.size ||
+    before.stat.mtimeMs !== after.stat.mtimeMs ||
+    before.stat.ctimeMs !== after.stat.ctimeMs ||
+    before.stat.ino !== after.stat.ino
+  ) {
+    throw new Error(`Server jar changed while its digest was being calculated: ${target}`)
+  }
+  return { sha1: hash.digest('hex'), stat: after.stat }
 }
 
 async function writeNewFile (directory, filename, contents) {
@@ -661,11 +680,14 @@ async function verifyServerPreconditions () {
   if (process.platform !== 'win32') throw new Error('This acceptance runner requires the exact Windows server path F:\\Mineflayer-Development\\servers\\vanilla-26.4.1')
   const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(SERVER_DIRECTORY)
   if (!samePath(canonicalServerDirectory, SERVER_DIRECTORY)) throw new Error('Vanilla server directory resolves through an unexpected path')
-  const jar = await inspectRegularFile(SERVER_JAR, canonicalServerDirectory).catch(error => {
+  const jar = await hashRegularFileSha1(SERVER_JAR, canonicalServerDirectory).catch(error => {
     if (error.code === 'ENOENT') return null
     throw error
   })
   if (!jar) throw new Error(`Exact Vanilla 26.4.1 jar is missing: ${SERVER_JAR}`)
+  if (jar.sha1 !== EXPECTED_SERVER_JAR_SHA1) {
+    throw new Error(`Vanilla 26.4.1 jar SHA-1 mismatch: expected ${EXPECTED_SERVER_JAR_SHA1}, got ${jar.sha1}`)
+  }
   const sourceEulaPath = path.join(SERVER_DIRECTORY, 'eula.txt')
   await inspectRegularFile(sourceEulaPath, canonicalServerDirectory)
   const authorizedEula = await fs.readFile(sourceEulaPath, 'utf8')
@@ -673,14 +695,17 @@ async function verifyServerPreconditions () {
   if (!/^\s*eula\s*=\s*true\s*$/mi.test(authorizedEula)) {
     throw new Error(`Refusing to start: existing EULA authorization is missing from ${sourceEulaPath}`)
   }
-  return { jarSizeBytes: jar.stat.size, authorizedEula }
+  return { jarSizeBytes: jar.stat.size, jarSha1: jar.sha1, authorizedEula }
 }
 
-async function verifyServerJar (expectedSize) {
+async function verifyServerJar (expectedSize, expectedSha1) {
   const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(SERVER_DIRECTORY)
   if (!samePath(canonicalServerDirectory, SERVER_DIRECTORY)) throw new Error('Vanilla server directory resolves through an unexpected path')
-  const jar = await inspectRegularFile(SERVER_JAR, canonicalServerDirectory)
+  const jar = await hashRegularFileSha1(SERVER_JAR, canonicalServerDirectory)
   if (jar.stat.size !== expectedSize) throw new Error('Vanilla server jar changed after preflight')
+  if (jar.sha1 !== expectedSha1 || jar.sha1 !== EXPECTED_SERVER_JAR_SHA1) {
+    throw new Error(`Vanilla server jar SHA-1 mismatch immediately before spawn: expected ${EXPECTED_SERVER_JAR_SHA1}, got ${jar.sha1}`)
+  }
   return jar
 }
 
@@ -965,6 +990,8 @@ async function main () {
   let outputDirectoryClaimed = false
   let javaTempDirectoryCreated = false
   let jarSizeBytesAtPreflight = null
+  let jarSha1AtPreflight = null
+  let jarSha1BeforeLaunch = null
   let results = []
   let runError = null
   let serverCleanup = { stopped: false, reason: 'not-started' }
@@ -985,9 +1012,10 @@ async function main () {
 
   try {
     await verifyTaskRoot()
-    const { jarSizeBytes, authorizedEula } = await verifyServerPreconditions()
+    const { jarSizeBytes, jarSha1, authorizedEula } = await verifyServerPreconditions()
     if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
     jarSizeBytesAtPreflight = jarSizeBytes
+    jarSha1AtPreflight = jarSha1
     const port = await reserveLoopbackPort()
     if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
     await ensureSafeDirectory(RUNTIME_ROOT, { createMissing: true })
@@ -1007,7 +1035,8 @@ async function main () {
     await writeNewFile(serverWorldDirectory, 'server.properties', serverProperties(port))
     await verifyCurrentRunDirectories()
     await ensureSafeDirectory(serverWorldDirectory)
-    await verifyServerJar(jarSizeBytesAtPreflight)
+    const verifiedJar = await verifyServerJar(jarSizeBytesAtPreflight, jarSha1AtPreflight)
+    jarSha1BeforeLaunch = verifiedJar.sha1
     server = launchServer(port, serverWorldDirectory, JAVA_TEMP_DIRECTORY)
     await startServer(server, shared.abortController.signal)
     process.stdout.write(`Vanilla 26.4.1 ready on 127.0.0.1:${port}; world is disposable.\n`)
@@ -1083,6 +1112,9 @@ async function main () {
     server: {
       sourceDirectory: SERVER_DIRECTORY,
       jar: SERVER_JAR,
+      expectedJarSha1: EXPECTED_SERVER_JAR_SHA1,
+      jarSha1AtPreflight,
+      jarSha1BeforeLaunch,
       jarSizeBytes: jarSizeBytesAtPreflight,
       host: '127.0.0.1',
       port: server?.port ?? null,
@@ -1127,6 +1159,9 @@ async function main () {
     startedAt: runStartedAt,
     endedAt: runEndedAt,
     jarSizeBytesAtPreflight,
+    expectedServerJarSha1: EXPECTED_SERVER_JAR_SHA1,
+    serverJarSha1AtPreflight: jarSha1AtPreflight,
+    serverJarSha1BeforeLaunch: jarSha1BeforeLaunch,
     error: runError,
     interruptedWith,
     resultsFile: outputDirectoryClaimed ? path.join(OUTPUT_DIRECTORY, 'results.json') : null,
