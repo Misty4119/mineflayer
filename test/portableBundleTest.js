@@ -31,7 +31,8 @@ function createBundle () {
   const packageJson = {
     name: 'fixture-project',
     version: '1.0.0',
-    dependencies: { 'fixture-package': `file:../packages/${tarballName}` }
+    dependencies: { 'fixture-package': `file:../packages/${tarballName}` },
+    devDependencies: { 'fixture-project': './' }
   }
   const packageJsonPath = path.join(projectDir, 'package.json')
   fs.writeFileSync(packageJsonPath, `${JSON.stringify(packageJson, null, 2)}\n`)
@@ -41,8 +42,19 @@ function createBundle () {
     version: packageJson.version,
     lockfileVersion: 3,
     packages: {
-      '': { name: packageJson.name, version: packageJson.version, dependencies: packageJson.dependencies },
-      'node_modules/fixture-package': { resolved: packageJson.dependencies['fixture-package'], version: '1.0.0' }
+      '': {
+        name: packageJson.name,
+        version: packageJson.version,
+        dependencies: packageJson.dependencies,
+        devDependencies: packageJson.devDependencies
+      },
+      'node_modules/fixture-package': { resolved: packageJson.dependencies['fixture-package'], version: '1.0.0' },
+      [`node_modules/${packageJson.name}`]: {
+        resolved: 'file:',
+        version: packageJson.version,
+        dev: true,
+        dependencies: { ...packageJson.dependencies }
+      }
     }
   }
   const lockPath = path.join(projectDir, 'package-lock.json')
@@ -65,6 +77,8 @@ function verify (bundleRoot) {
 }
 
 describe('portable bundle verifier', function () {
+  this.timeout(15000)
+
   let tempRoot
   let bundleRoot
   let projectDir
@@ -92,6 +106,22 @@ describe('portable bundle verifier', function () {
     const result = verify(incomplete)
     assert.notEqual(result.status, 0)
     assert.match(`${result.stdout}${result.stderr}`, /bundle-manifest\.json/)
+  })
+
+  it('rejects stale self-link dependency metadata', function () {
+    const lockPath = path.join(projectDir, 'package-lock.json')
+    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+    lock.packages[`node_modules/${lock.name}`].dependencies['fixture-package'] = '^1.0.0'
+    fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`)
+
+    const manifestPath = path.join(bundleRoot, 'bundle-manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    manifest.lockSha256 = sha256(lockPath)
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+
+    const result = verify(bundleRoot)
+    assert.notEqual(result.status, 0)
+    assert.match(`${result.stdout}${result.stderr}`, /self-link.*dependencies.*match.*package\.json/i)
   })
 
   it('rejects a file dependency whose symlink target escapes the bundle', function () {

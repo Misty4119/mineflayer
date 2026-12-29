@@ -60,3 +60,9 @@ semver@5.7.3 (1 copy); semver@6.3.2 (4 copies); semver@7.8.6 (1 copy)
 ```
 
 `git diff --check` passed. No Mineflayer test suite was run; this task requested clean install, tree/audit verification, and lint.
+
+## Lock self-link review follow-up
+
+The review found that `packages["node_modules/mineflayer"].dependencies` in the source lockfile still contained the older registry ranges for seven RC2 local dependencies, while `packages[""].dependencies` and `package.json` already named the sibling worktrees. The self-link dependency map is now synchronized with `package.json` (19 direct dependencies). The portable generator also copies its rewritten root dependency map into both lockfile root and self-link entries, and the verifier rejects either map when it differs from `project/package.json`.
+
+The focused regression test was run test-first: `npm run mocha_test -- test/portableBundleTest.js` reported 5 passing and 1 failing because the verifier accepted a stale self-link map. After the fix it reported 6 passing. `npm run lint` passed, and a Node assertion confirmed both source lock maps exactly match `package.json`.

@@ -191,6 +191,11 @@ for (const [key, record] of Object.entries(portableLock.packages)) {
   if (!item) throw new Error(`Lockfile has an unbundled local source dependency at ${key}: ${record.resolved}`)
   record.resolved = `file:../packages/${item.file}`
 }
+if (!portableLock.packages['']) throw new Error('Lockfile root package entry is missing')
+portableLock.packages[''].dependencies = { ...portablePackage.dependencies }
+const selfLink = portableLock.packages[`node_modules/${portablePackage.name}`]
+if (!selfLink) throw new Error(`Lockfile self-link entry is missing for ${portablePackage.name}`)
+selfLink.dependencies = { ...portablePackage.dependencies }
 
 const minecraftDataSpec = portablePackage.dependencies['minecraft-data']
 if (minecraftDataSpec !== 'file:vendor/minecraft-data') throw new Error(`Unexpected vendored minecraft-data dependency: ${minecraftDataSpec}`)

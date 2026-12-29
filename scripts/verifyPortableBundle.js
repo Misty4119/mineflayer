@@ -13,6 +13,14 @@ function sha256 (file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 
+function sameDependencyMap (actual, expected) {
+  const actualMap = actual || {}
+  const expectedMap = expected || {}
+  const actualNames = Object.keys(actualMap)
+  const expectedNames = Object.keys(expectedMap)
+  return actualNames.length === expectedNames.length && expectedNames.every(name => actualMap[name] === expectedMap[name])
+}
+
 const privateDirectoryNames = new Set([
   '.auth',
   '.cache',
@@ -100,6 +108,13 @@ function verifyBundle (bundleRoot) {
     if (manifest.lockSha256 !== sha256(packageLockPath)) fail('package-lock.json SHA-256 does not match the manifest')
     if (manifest.application?.projectPackageJsonSha256 !== sha256(packageJsonPath)) fail('project/package.json SHA-256 does not match the manifest')
     if (!Array.isArray(manifest.packages) || manifest.packages.length === 0) fail('manifest package list is empty')
+    if (!sameDependencyMap(lock.packages?.['']?.dependencies, packageJson.dependencies)) fail('root lockfile dependencies do not match package.json')
+    const selfLinkKey = `node_modules/${packageJson.name}`
+    const selfLink = lock.packages?.[selfLinkKey]
+    const directDependencies = Object.assign({}, packageJson.dependencies, packageJson.devDependencies, packageJson.optionalDependencies, packageJson.peerDependencies)
+    const hasLocalSelfLink = Object.entries(directDependencies).some(([name, spec]) => name === packageJson.name && (spec === '.' || spec === './' || spec === 'file:' || spec === 'file:.' || spec === 'file:./'))
+    if (hasLocalSelfLink && !selfLink) fail(`self-link lock entry is missing for ${packageJson.name}`)
+    if (selfLink && !sameDependencyMap(selfLink.dependencies, packageJson.dependencies)) fail(`self-link package ${packageJson.name} dependencies do not match package.json`)
 
     for (const item of manifest.packages || []) {
       if (typeof item.file !== 'string' || path.basename(item.file) !== item.file) {
