@@ -23,6 +23,11 @@ const WORLDS_ROOT = path.join(RUNTIME_ROOT, 'worlds')
 const CASE_TIMEOUT_MS = 120000
 const SERVER_START_TIMEOUT_MS = 120000
 const SERVER_STOP_TIMEOUT_MS = 10000
+const PROCESS_TREE_POLL_MS = 1000
+const PROCESS_QUERY_TIMEOUT_MS = 10000
+const PROCESS_TREE_KILL_TIMEOUT_MS = 15000
+const MAX_TRACKED_SERVER_DESCENDANTS = 128
+const ROOT_IDENTITY_CAPTURE_WINDOW_MS = 5000
 const RUN_ID = createRunId()
 const RUN_DIRECTORY = path.join(RUNS_ROOT, RUN_ID)
 const OUTPUT_DIRECTORY = path.join(RUN_DIRECTORY, 'evidence')
@@ -742,6 +747,307 @@ function serverProperties (port) {
   ].join('\n')
 }
 
+function isChildRunning (child) {
+  return child.exitCode == null && child.signalCode == null
+}
+
+function processIdentityKey (identity) {
+  return `${identity.pid}:${identity.createdAt}`
+}
+
+function processCreationTimeMs (createdAt) {
+  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{7})$/.exec(createdAt)
+  if (!match) return null
+  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6]), Number(match[7].slice(0, 3)))
+}
+
+function runBoundedProcess (file, args, timeoutMs, maxOutputBytes = 8 * 1024 * 1024) {
+  return new Promise(resolve => {
+    let child
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let outputExceeded = false
+    let settled = false
+    let forcedFinishTimer
+    const finish = result => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(forcedFinishTimer)
+      resolve({ stdout, stderr, timedOut, outputExceeded, ...result })
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child?.kill('SIGKILL')
+      } catch {}
+      forcedFinishTimer = setTimeout(() => finish({ exitCode: null, signalCode: null }), 2000)
+    }, timeoutMs)
+    try {
+      child = spawn(file, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (error) {
+      finish({ spawnError: error.message, exitCode: null, signalCode: null })
+      return
+    }
+    const append = (target, chunk) => {
+      const next = `${target}${chunk.toString('utf8')}`
+      if (Buffer.byteLength(next) > maxOutputBytes) {
+        outputExceeded = true
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+        return target
+      }
+      return next
+    }
+    child.stdout.on('data', chunk => { stdout = append(stdout, chunk) })
+    child.stderr.on('data', chunk => { stderr = append(stderr, chunk) })
+    child.once('error', error => finish({ spawnError: error.message, exitCode: null, signalCode: null }))
+    child.once('close', (exitCode, signalCode) => finish({ exitCode, signalCode }))
+  })
+}
+
+async function getWindowsProcessSnapshot () {
+  const script = [
+    '$rows = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate, Name | ForEach-Object {',
+    '  if ($_.CreationDate) {',
+    '    [pscustomobject]@{',
+    '      pid = [int]$_.ProcessId',
+    '      parentPid = [int]$_.ParentProcessId',
+    "      createdAt = $_.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.fffffff')",
+    '      name = [string]$_.Name',
+    '    }',
+    '  }',
+    '})',
+    'ConvertTo-Json -InputObject $rows -Compress -Depth 3'
+  ].join('\n')
+  const result = await runBoundedProcess('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], PROCESS_QUERY_TIMEOUT_MS)
+  if (result.spawnError) throw new Error(`Could not start PowerShell process snapshot: ${result.spawnError}`)
+  if (result.timedOut) throw new Error('PowerShell process snapshot timed out')
+  if (result.outputExceeded) throw new Error('PowerShell process snapshot exceeded its output limit')
+  if (result.exitCode !== 0) throw new Error(`PowerShell process snapshot failed with code ${result.exitCode}: ${result.stderr.trim()}`)
+  let rows
+  try {
+    rows = JSON.parse(result.stdout.trim())
+  } catch (error) {
+    throw new Error(`Could not parse PowerShell process snapshot: ${error.message}`)
+  }
+  if (!Array.isArray(rows)) rows = rows ? [rows] : []
+  return rows.map(row => {
+    const pid = Number(row.pid)
+    const parentPid = Number(row.parentPid)
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(parentPid) || parentPid < 0) {
+      throw new Error('PowerShell returned an invalid process ID')
+    }
+    if (typeof row.createdAt !== 'string' || !/^\d{14}\.\d{7}$/.test(row.createdAt)) {
+      throw new Error(`PowerShell returned an invalid process creation time for PID ${pid}`)
+    }
+    return { pid, parentPid, createdAt: row.createdAt, name: String(row.name || '') }
+  })
+}
+
+async function captureServerProcessTree (server) {
+  const tree = server.processTree
+  const rows = await getWindowsProcessSnapshot()
+  const byPid = new Map(rows.map(row => [row.pid, row]))
+  tree.snapshotCount++
+  tree.lastSnapshotAt = new Date().toISOString()
+  tree.lastSnapshotError = null
+
+  const rootRow = byPid.get(server.pid)
+  if (!tree.rootIdentity && rootRow && isChildRunning(server.child)) {
+    const creationMs = processCreationTimeMs(rootRow.createdAt)
+    const launchDeltaMs = creationMs == null ? Infinity : Math.abs(creationMs - server.launchedAtMs)
+    if (rootRow.name.toLowerCase() !== 'java.exe' || launchDeltaMs > ROOT_IDENTITY_CAPTURE_WINDOW_MS) {
+      tree.rootIdentityConflict = {
+        observedCreatedAt: rootRow.createdAt,
+        observedName: rootRow.name,
+        launchDeltaMs,
+        reason: 'PID did not match the newly spawned Java child'
+      }
+    } else {
+      tree.rootIdentity = { pid: rootRow.pid, createdAt: rootRow.createdAt, name: rootRow.name }
+    }
+  } else if (tree.rootIdentity && rootRow && rootRow.createdAt !== tree.rootIdentity.createdAt && isChildRunning(server.child)) {
+    tree.rootIdentityConflict = { observedCreatedAt: rootRow.createdAt, expectedCreatedAt: tree.rootIdentity.createdAt }
+  }
+
+  if (!tree.rootIdentity || !rootRow || rootRow.createdAt !== tree.rootIdentity.createdAt) return rows
+  const reachable = new Map([[server.pid, tree.rootIdentity]])
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const row of rows) {
+      if (row.pid === server.pid || reachable.has(row.pid)) continue
+      const parentIdentity = reachable.get(row.parentPid)
+      const currentParent = byPid.get(row.parentPid)
+      if (!parentIdentity || !currentParent || currentParent.createdAt !== parentIdentity.createdAt) continue
+      const identity = { pid: row.pid, createdAt: row.createdAt, name: row.name, parentKey: processIdentityKey(parentIdentity) }
+      const key = processIdentityKey(identity)
+      if (!tree.descendants.has(key)) {
+        if (tree.descendants.size >= MAX_TRACKED_SERVER_DESCENDANTS) {
+          throw new Error(`Server process tree exceeded the ${MAX_TRACKED_SERVER_DESCENDANTS}-descendant tracking limit`)
+        }
+        tree.descendants.set(key, identity)
+      }
+      reachable.set(row.pid, identity)
+      changed = true
+    }
+  }
+  return rows
+}
+
+function startProcessTreeMonitor (server) {
+  const tree = server.processTree
+  const poll = async () => {
+    if (!isChildRunning(server.child) || tree.exitCleanupPromise) return
+    const capture = captureServerProcessTree(server)
+    tree.captureInFlight = capture
+    try {
+      await capture
+    } catch (error) {
+      tree.lastSnapshotError = error.message
+    } finally {
+      if (tree.captureInFlight === capture) tree.captureInFlight = null
+    }
+    if (isChildRunning(server.child) && !tree.exitCleanupPromise) {
+      tree.monitorTimer = setTimeout(() => {
+        tree.monitorTimer = null
+        poll().catch(() => {})
+      }, PROCESS_TREE_POLL_MS)
+      tree.monitorTimer.unref?.()
+    }
+  }
+  poll().catch(() => {})
+}
+
+function makeGuardedTaskkillScript (identity) {
+  if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0 || !/^\d{14}\.\d{7}$/.test(identity.createdAt)) {
+    throw new Error('Refusing taskkill for an invalid process identity')
+  }
+  return [
+    `$targetPid = ${identity.pid}`,
+    `$expectedCreatedAt = '${identity.createdAt}'`,
+    '$target = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $targetPid"',
+    "if ($null -eq $target) { Write-Output 'already-exited'; exit 0 }",
+    "$actualCreatedAt = $target.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.fffffff')",
+    "if ($actualCreatedAt -cne $expectedCreatedAt) { Write-Output 'identity-mismatch'; exit 17 }",
+    '& "$env:SystemRoot\\System32\\taskkill.exe" /PID $targetPid /T /F',
+    '$taskkillStatus = $LASTEXITCODE',
+    'Write-Output "taskkillExitCode=$taskkillStatus"',
+    'exit $taskkillStatus'
+  ].join('\n')
+}
+
+async function taskkillProcessTree (identity, phase) {
+  const result = await runBoundedProcess(
+    'powershell.exe',
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', makeGuardedTaskkillScript(identity)],
+    PROCESS_TREE_KILL_TIMEOUT_MS,
+    1024 * 1024
+  )
+  let status
+  if (result.spawnError) status = 'spawn-error'
+  else if (result.timedOut) status = 'timed-out'
+  else if (result.outputExceeded) status = 'output-limit'
+  else if (/already-exited/.test(result.stdout)) status = 'already-exited'
+  else if (/identity-mismatch/.test(result.stdout)) status = 'identity-mismatch'
+  else status = `taskkill-exit-${result.exitCode}`
+  return {
+    phase,
+    pid: identity.pid,
+    expectedCreationTime: identity.createdAt,
+    status,
+    exitCode: result.exitCode,
+    signalCode: result.signalCode,
+    timedOut: result.timedOut,
+    spawnError: result.spawnError ?? null,
+    stdout: result.stdout.trim().slice(-2000),
+    stderr: result.stderr.trim().slice(-2000)
+  }
+}
+
+async function cleanupExitedServerTree (server) {
+  const tree = server.processTree
+  if (tree.monitorTimer) clearTimeout(tree.monitorTimer)
+  tree.monitorTimer = null
+  if (tree.captureInFlight) await tree.captureInFlight.catch(() => {})
+  if (!tree.rootIdentity) {
+    return { confirmed: false, error: 'Java root process identity was never captured', actions: tree.cleanupActions }
+  }
+  if (tree.rootIdentityConflict) {
+    return {
+      confirmed: false,
+      error: `Java root PID ${tree.rootIdentity.pid} changed creation identity while the child was live`,
+      rootIdentityConflict: tree.rootIdentityConflict,
+      actions: tree.cleanupActions
+    }
+  }
+
+  let rows = await getWindowsProcessSnapshot()
+  let rootRow = rows.find(row => row.pid === tree.rootIdentity.pid)
+  if (rootRow?.createdAt === tree.rootIdentity.createdAt) {
+    return { confirmed: false, error: `Direct child PID ${tree.rootIdentity.pid} still appears after its exit event`, actions: tree.cleanupActions }
+  }
+
+  const unknownDirectChildren = () => rows.filter(row => row.parentPid === tree.rootIdentity.pid && !tree.descendants.has(processIdentityKey(row)))
+  let unknown = unknownDirectChildren()
+  if (unknown.length) {
+    return {
+      confirmed: false,
+      error: `Untracked process(es) still reference the exited server PID ${tree.rootIdentity.pid}; refusing to signal them`,
+      untrackedChildren: unknown.map(row => ({ pid: row.pid, createdAt: row.createdAt, name: row.name })),
+      actions: tree.cleanupActions
+    }
+  }
+
+  const active = new Map()
+  for (const identity of tree.descendants.values()) {
+    const current = rows.find(row => row.pid === identity.pid)
+    if (current?.createdAt === identity.createdAt) active.set(processIdentityKey(identity), identity)
+  }
+  const roots = [...active.values()].filter(identity => !active.has(identity.parentKey))
+  for (const identity of roots) {
+    const action = await taskkillProcessTree(identity, 'tracked-descendant-tree-cleanup')
+    tree.cleanupActions.push(action)
+    if (action.status === 'spawn-error' || action.status === 'timed-out' || action.status === 'output-limit') {
+      return { confirmed: false, error: `Could not complete bounded process-tree cleanup for PID ${identity.pid}: ${action.status}`, actions: tree.cleanupActions }
+    }
+    if (action.status.startsWith('taskkill-exit-') && action.exitCode !== 0) {
+      const recheck = await getWindowsProcessSnapshot()
+      const stillSameProcess = recheck.some(row => row.pid === identity.pid && row.createdAt === identity.createdAt)
+      if (stillSameProcess) {
+        return { confirmed: false, error: `taskkill.exe returned ${action.exitCode} for tracked PID ${identity.pid}`, actions: tree.cleanupActions }
+      }
+    }
+  }
+
+  rows = await getWindowsProcessSnapshot()
+  rootRow = rows.find(row => row.pid === tree.rootIdentity.pid)
+  const rootStillSame = rootRow?.createdAt === tree.rootIdentity.createdAt
+  const remaining = [...tree.descendants.values()].filter(identity => rows.some(row => row.pid === identity.pid && row.createdAt === identity.createdAt))
+  unknown = rows.filter(row => row.parentPid === tree.rootIdentity.pid && !tree.descendants.has(processIdentityKey(row)))
+  if (rootStillSame || remaining.length || unknown.length) {
+    return {
+      confirmed: false,
+      error: `Server process tree still has ${remaining.length} tracked and ${unknown.length} untracked descendant(s) after cleanup`,
+      remaining: remaining.map(identity => ({ pid: identity.pid, createdAt: identity.createdAt, name: identity.name })),
+      untrackedChildren: unknown.map(row => ({ pid: row.pid, createdAt: row.createdAt, name: row.name })),
+      actions: tree.cleanupActions
+    }
+  }
+  return {
+    confirmed: true,
+    rootPid: tree.rootIdentity.pid,
+    rootCreationTime: tree.rootIdentity.createdAt,
+    observedDescendants: tree.descendants.size,
+    trackedDescendantsExited: true,
+    untrackedDirectChildren: 0,
+    actions: tree.cleanupActions
+  }
+}
+
 function launchServer (port, serverWorldDirectory, javaTempDirectory) {
   const child = spawn('java', [`-Djava.io.tmpdir=${javaTempDirectory}`, '-Xms512M', '-Xmx1536M', '-jar', SERVER_JAR, 'nogui'], {
     cwd: serverWorldDirectory,
@@ -767,6 +1073,18 @@ function launchServer (port, serverWorldDirectory, javaTempDirectory) {
     signalCode: null,
     spawnError: null,
     recentOutput: '',
+    processTree: {
+      rootIdentity: null,
+      descendants: new Map(),
+      monitorTimer: null,
+      captureInFlight: null,
+      snapshotCount: 0,
+      lastSnapshotAt: null,
+      lastSnapshotError: null,
+      cleanupActions: [],
+      exitCleanupPromise: null,
+      cleanupResult: null
+    },
     ready: deferred()
   }
   const onOutput = chunk => {
@@ -779,11 +1097,25 @@ function launchServer (port, serverWorldDirectory, javaTempDirectory) {
     if (child.pid == null) server.spawnError = error
     server.ready.reject(error)
   })
+  child.once('spawn', () => startProcessTreeMonitor(server))
   child.once('exit', (exitCode, signalCode) => {
     server.endedAt = new Date().toISOString()
     server.endedAtMs = Date.now()
     server.exitCode = exitCode
     server.signalCode = signalCode
+    if (server.processTree.monitorTimer) clearTimeout(server.processTree.monitorTimer)
+    server.processTree.monitorTimer = null
+    server.processTree.exitCleanupPromise = cleanupExitedServerTree(server).then(
+      result => {
+        server.processTree.cleanupResult = result
+        return result
+      },
+      error => {
+        const result = { confirmed: false, error: error.message, actions: server.processTree.cleanupActions }
+        server.processTree.cleanupResult = result
+        return result
+      }
+    )
     if (!server.readyResolved) {
       server.ready.reject(new Error(`Vanilla server exited before ready (code ${exitCode}, signal ${signalCode})`))
     }
@@ -831,26 +1163,46 @@ async function stopServer (server) {
   if (!server) return { stopped: true, reason: 'not-started' }
   const child = server.child
   if (server.spawnError && child.pid == null) {
-    return { stopped: true, reason: 'spawn-failed', error: server.spawnError.message }
+    return { stopped: true, reason: 'spawn-failed', error: server.spawnError.message, processTree: { confirmed: true, reason: 'no-child-process' } }
   }
-  if (child.exitCode == null && child.signalCode == null) {
+  let taskkillFallback = null
+  if (isChildRunning(child)) {
     try {
       if (child.stdin.writable) child.stdin.write('stop\n')
     } catch {}
     let exited = await waitForChildExit(child, SERVER_STOP_TIMEOUT_MS)
     if (!exited) {
-      try {
-        child.kill('SIGTERM')
-      } catch {}
+      const rootIdentity = server.processTree.rootIdentity
+      if (rootIdentity) {
+        taskkillFallback = await taskkillProcessTree(rootIdentity, 'direct-child-bounded-fallback')
+        server.processTree.cleanupActions.push(taskkillFallback)
+      } else {
+        taskkillFallback = { phase: 'direct-child-bounded-fallback', status: 'identity-unavailable-skipped', pid: server.pid }
+      }
+      exited = await waitForChildExit(child, 10000)
+    }
+    if (!exited) {
+      if (isChildRunning(child)) {
+        try {
+          child.kill('SIGTERM')
+        } catch {}
+      }
       exited = await waitForChildExit(child, 5000)
     }
     if (!exited) {
-      try {
-        child.kill('SIGKILL')
-      } catch {}
+      if (isChildRunning(child)) {
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+      }
       exited = await waitForChildExit(child, 3000)
     }
     if (!exited) throw new Error(`Could not confirm exit of Vanilla server process ${server.pid}`)
+  }
+  if (isChildRunning(child)) throw new Error(`Vanilla server process ${server.pid} still reports as running`)
+  const processTree = await (server.processTree.exitCleanupPromise || cleanupExitedServerTree(server))
+  if (!processTree.confirmed) {
+    throw new Error(`Could not confirm cleanup of Vanilla server process tree: ${processTree.error || 'unknown process-tree state'}`)
   }
   let resourceUsage = null
   if (typeof child.resourceUsage === 'function') {
@@ -867,6 +1219,8 @@ async function stopServer (server) {
     signalCode: child.signalCode,
     endedAt: server.endedAt || new Date().toISOString(),
     uptimeMs: Math.max(0, (server.endedAtMs || Date.now()) - server.launchedAtMs),
+    taskkillFallback,
+    processTree,
     resourceUsageAvailable: typeof child.resourceUsage === 'function',
     resourceUsage
   }
@@ -1072,7 +1426,13 @@ async function main () {
     try {
       serverCleanup = await stopServer(server)
     } catch (error) {
-      serverCleanup = { stopped: false, pid: server?.pid ?? null, error: error.message }
+      serverCleanup = {
+        stopped: false,
+        pid: server?.pid ?? null,
+        error: error.message,
+        processTree: server?.processTree.cleanupResult ?? null,
+        processTreeActions: server?.processTree.cleanupActions ?? []
+      }
       runError ||= { name: 'ServerCleanupError', message: error.message }
     }
     if (serverWorldDirectory && serverCleanup.stopped) {
@@ -1128,6 +1488,7 @@ async function main () {
             exitCode: server.exitCode,
             signalCode: server.signalCode,
             uptimeMs: serverCleanup.uptimeMs ?? null,
+            processTree: serverCleanup.processTree ?? server.processTree.cleanupResult,
             resourceUsageAvailable: serverCleanup.resourceUsageAvailable ?? false,
             resourceUsage: serverCleanup.resourceUsage ?? null
           }
