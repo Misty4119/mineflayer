@@ -14,6 +14,7 @@ const {
   assessRootIdentity,
   buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
+  normalizeProcessSnapshot,
   processIdentityKey,
   processIdentityMatches
 } = require('./live-vanilla-26.4.1-process-tree')
@@ -938,23 +939,7 @@ async function getWindowsProcessSnapshot (tree = null, purpose = 'process-snapsh
       throw new Error(`Could not parse PowerShell process snapshot: ${error.message}`)
     }
     if (!Array.isArray(rows)) rows = rows ? [rows] : []
-    const processes = rows.map(row => {
-      const pid = Number(row.pid)
-      const parentPid = Number(row.parentPid)
-      if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(parentPid) || parentPid < 0) {
-        throw new Error('PowerShell returned an invalid process ID')
-      }
-      if (typeof row.createdAt !== 'string' || !/^\d{14}\.\d{7}$/.test(row.createdAt)) {
-        throw new Error(`PowerShell returned an invalid process creation time for PID ${pid}`)
-      }
-      return {
-        pid,
-        parentPid,
-        createdAt: row.createdAt,
-        name: String(row.name || ''),
-        executablePath: String(row.executablePath || '') || null
-      }
-    })
+    const processes = normalizeProcessSnapshot(rows)
     if (tree) {
       tree.snapshotCount++
       tree.firstSnapshotAt ||= new Date().toISOString()

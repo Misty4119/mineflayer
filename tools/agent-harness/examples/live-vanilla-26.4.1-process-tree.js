@@ -20,6 +20,29 @@ function processIdentityMatches (row, identity) {
   return true
 }
 
+function normalizeProcessSnapshot (rows) {
+  const processes = []
+  for (const row of rows) {
+    const pid = Number(row.pid)
+    if (!Number.isSafeInteger(pid) || pid < 0) throw new Error('PowerShell returned an invalid process ID')
+    if (pid === 0) continue
+
+    const parentPid = Number(row.parentPid)
+    if (!Number.isSafeInteger(parentPid) || parentPid < 0) throw new Error('PowerShell returned an invalid process ID')
+    if (typeof row.createdAt !== 'string' || !/^\d{14}\.\d{7}$/.test(row.createdAt)) {
+      throw new Error(`PowerShell returned an invalid process creation time for PID ${pid}`)
+    }
+    processes.push({
+      pid,
+      parentPid,
+      createdAt: row.createdAt,
+      name: String(row.name || ''),
+      executablePath: String(row.executablePath || '') || null
+    })
+  }
+  return processes
+}
+
 function assessRootIdentity (row, { expectedPid, runnerPid, launchedAtMs, captureWindowMs }) {
   const reject = reason => ({ accepted: false, reason })
   if (!row || row.pid !== expectedPid) return reject('process PID did not match the spawned child')
@@ -96,6 +119,7 @@ module.exports = {
   assessRootIdentity,
   buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
+  normalizeProcessSnapshot,
   processCreationTimeMs,
   processIdentityKey,
   processIdentityMatches

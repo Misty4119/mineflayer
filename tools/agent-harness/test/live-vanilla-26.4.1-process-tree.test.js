@@ -6,6 +6,7 @@ const {
   assessRootIdentity,
   buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
+  normalizeProcessSnapshot,
   processIdentityMatches
 } = require('../examples/live-vanilla-26.4.1-process-tree')
 
@@ -90,4 +91,21 @@ test('unconfirmed server exit report preserves process-tree diagnostics and clea
   })
   assert.equal(result.processTree.diagnostics, diagnostics)
   assert.equal(result.processTreeActions, cleanupActions)
+})
+
+test('process snapshot normalization skips the Windows System Idle Process PID 0', () => {
+  const rows = [
+    identity(0, 0, '20261230120000.0000000', 'System Idle Process'),
+    identity(420, 0, '20261230120100.1234567', 'java.exe', 'F:\\Java\\bin\\java.exe')
+  ]
+
+  assert.deepEqual(normalizeProcessSnapshot(rows), [
+    {
+      pid: 420,
+      parentPid: 0,
+      createdAt: '20261230120100.1234567',
+      name: 'java.exe',
+      executablePath: 'F:\\Java\\bin\\java.exe'
+    }
+  ])
 })
