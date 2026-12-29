@@ -438,7 +438,7 @@ async function configureScene (server, shared) {
   const commands = [
     'difficulty peaceful',
     'time set noon',
-    'gamerule doDaylightCycle false',
+    'gamerule minecraft:advance_time false',
     'fill -4 64 -4 4 64 4 minecraft:stone',
     'tp HarnessMover 0.5 65 0.5',
     'tp HarnessCrafter 1.5 65 0.5',
@@ -461,6 +461,15 @@ async function configureScene (server, shared) {
     signal: shared.abortController.signal,
     timeoutMs: 20000,
     label: 'all three clients at their shared-scene positions'
+  })
+  await waitForCondition(() => [...targets.keys()].every(id => {
+    const bot = shared.bots.get(id)
+    const position = bot?.entity?.position
+    return position && bot.blockAt(position.offset(0, -1, 0))?.name === 'stone'
+  }), {
+    signal: shared.abortController.signal,
+    timeoutMs: 20000,
+    label: 'filled stone floor update visible to all three clients'
   })
   shared.sceneReadyAt = new Date().toISOString()
 }
@@ -1716,6 +1725,7 @@ async function main () {
             endedAt: server.endedAt,
             exitCode: server.exitCode,
             signalCode: server.signalCode,
+            serverOutputTail: server.recentOutput,
             uptimeMs: serverCleanup.uptimeMs ?? null,
             processTree: serverCleanup.processTree ?? server.processTree.cleanupResult,
             resourceUsageAvailable: serverCleanup.resourceUsageAvailable ?? false,
