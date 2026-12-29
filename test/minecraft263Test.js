@@ -7,11 +7,11 @@ const { Vec3 } = require('vec3')
 const registry = require('prismarine-registry')('26.3')
 const digEverything = require('./externalTests/digEverything')('26.3')
 const Particle = require('../lib/particle')(registry)
-const { latestSupportedVersion } = require('../lib/version')
+const { testedVersions } = require('../lib/version')
 
 describe('Minecraft Java 26.3 support', function () {
   it('loads native 26.3 protocol and game data through the public registry API', function () {
-    assert.strictEqual(latestSupportedVersion, '26.3')
+    assert.ok(testedVersions.includes('26.3'))
 
     const data = minecraftData('26.3')
     assert.ok(data, 'minecraft-data must provide a native 26.3 dataset')

@@ -35,7 +35,7 @@
     "prismarine-physics": "file:../prismarine-physics",
     "prismarine-recipe": "^1.5.0",
     "prismarine-registry": "^1.10.0",
-    "prismarine-windows": "^2.9.0",
+    "prismarine-windows": "file:../prismarine-windows",
     "prismarine-world": "^3.6.0",
     "protodef": "^1.18.0",
     "typed-emitter": "^1.0.0",

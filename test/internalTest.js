@@ -355,6 +355,9 @@ for (const supportedVersion of mineflayer.testedVersions) {
             x: 1.5,
             y: 80,
             z: 1.5,
+            dx: 0,
+            dy: 0,
+            dz: 0,
             pitch: 0,
             yaw: 0,
             teleportId: 1,
@@ -376,10 +379,15 @@ for (const supportedVersion of mineflayer.testedVersions) {
             x: 1.0,
             y: -2.0,
             z: 0.5,
+            dx: 0,
+            dy: 0,
+            dz: 0,
             pitch: 0,
             yaw: 0,
             teleportId: 2,
-            flags: bot.supportFeature('positionPacketHasBitflags') ? { x: true, y: true, z: true, yaw: false, pitch: false } : 7
+            flags: bot.supportFeature('positionPacketHasBitflags')
+              ? { x: true, y: true, z: true, yaw: false, pitch: false, dy: bot.protocolVersion >= 768 }
+              : 7
           }
 
           // Set a known velocity *before* the relative update
@@ -425,6 +433,9 @@ for (const supportedVersion of mineflayer.testedVersions) {
             x: 1.5,
             y: 80,
             z: 1.5,
+            dx: 0,
+            dy: 0,
+            dz: 0,
             pitch: 0,
             yaw: 0,
             flags: bot.supportFeature('positionPacketHasBitflags') ? { x: false, y: false, z: false, yaw: false, pitch: false } : 0,
@@ -586,9 +597,12 @@ for (const supportedVersion of mineflayer.testedVersions) {
           x: 1.5,
           y: 80,
           z: 1.5,
+          dx: 0,
+          dy: 0,
+          dz: 0,
           pitch: 0,
           yaw: 0,
-          flags: 0,
+          flags: bot.supportFeature('positionPacketHasBitflags') ? {} : 0,
           teleportId: 0
         }
         server.on('playerJoin', async (client) => {
@@ -1262,21 +1276,27 @@ for (const supportedVersion of mineflayer.testedVersions) {
       }
       const bedId = bedBlock.id
 
-      bot.once('chunkColumnLoad', (columnPoint) => {
-        for (const bed in beds) {
-          const bedBock = bot.blockAt(beds[bed].foot)
-          const bedBockMetadata = bot.parseBedMetadata(bedBock)
-          assert.strictEqual(bedBockMetadata.facing, beds[bed].facing, 'The facing property seems to be wrong')
-          assert.strictEqual(bedBockMetadata.part, false, 'The part property seems to be wrong') // Is the foot
+      bot.once('chunkColumnLoad', async () => {
+        try {
+          assert.strictEqual(bot.entities[8]?.kind, 'Hostile mobs', 'hostile entity categories should resolve on legacy registries')
+          bot.activateBlock = () => bot.emit('entitySleep', bot.entity)
+          for (const bed of beds) {
+            const bedBlock = bot.blockAt(bed.foot)
+            const bedBlockMetadata = bot.parseBedMetadata(bedBlock)
+            assert.strictEqual(bedBlockMetadata.facing, bed.facing, 'The facing property seems to be wrong')
+            assert.strictEqual(bedBlockMetadata.part, false, 'The part property seems to be wrong') // Is the foot
 
-          if (beds[bed].throws) {
-            bot.sleep(bedBock).catch(err => assert.strictEqual(err, beds[bed].error))
-          } else {
-            bot.sleep(bedBock).catch(err => assert.ifError(err))
+            if (bed.throws) {
+              await assert.rejects(bot.sleep(bedBlock), err => err.message === bed.error.message)
+            } else {
+              await bot.sleep(bedBlock)
+              bot.emit('entityWake', bot.entity)
+            }
           }
+          done()
+        } catch (err) {
+          done(err)
         }
-
-        done()
       })
 
       server.once('playerJoin', (client) => {
@@ -1322,9 +1342,12 @@ for (const supportedVersion of mineflayer.testedVersions) {
           x: playerPos.x,
           y: playerPos.y,
           z: playerPos.z,
+          dx: 0,
+          dy: 0,
+          dz: 0,
           yaw: 0,
           pitch: 0,
-          flags: 0,
+          flags: bot.supportFeature('positionPacketHasBitflags') ? {} : 0,
           teleportId: 1
         })
 
@@ -1524,6 +1547,7 @@ for (const supportedVersion of mineflayer.testedVersions) {
           return
         }
         const { toNotchianYaw, toNotchianPitch } = require('../lib/conversions')
+        const Item = require('prismarine-item')(supportedVersion)
         const testYaw = 1.5
         const testPitch = -0.3
         server.on('playerJoin', async (client) => {
@@ -1555,6 +1579,8 @@ for (const supportedVersion of mineflayer.testedVersions) {
           })
 
           await sleep(100)
+          bot.quickBarSlot = 0
+          bot.inventory.updateSlot(bot.inventory.hotbarStart, new Item(registry.itemsByName.stick.id, 1))
           bot.entity.yaw = testYaw
           bot.entity.pitch = testPitch
           bot.activateItem()

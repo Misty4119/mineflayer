@@ -10,12 +10,11 @@ module.exports = () => async (bot) => {
 
   const promise = bot.creative.setInventorySlot(SLOT, item2)
 
-  try {
-    bot.creative.setInventorySlot(SLOT, item1)
-  } catch (err) {
-    assert.ok(err instanceof Error, 'The error has not been passed')
-    assert.ok(bot.inventory.slots[SLOT] == null)
-  }
+  await assert.rejects(
+    bot.creative.setInventorySlot(SLOT, item1),
+    Error,
+    'The error has not been passed'
+  )
 
   // setting a slot once works
   await promise

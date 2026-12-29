@@ -3,6 +3,31 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const { Vec3 } = require('vec3')
 
+describe('Minecraft Java 26.4 version support', () => {
+  it('loads native 26.4 and 26.4.1 data and exposes 26.4.1 as the newest tested version', () => {
+    const data = require('minecraft-data')
+    const registry = require('prismarine-registry')
+    const { latestSupportedVersion } = require('../lib/version')
+
+    assert.equal(latestSupportedVersion, '26.4.1')
+    assert.equal(registry('26.4').version.version, 778)
+    assert.equal(data('26.4').version.dataVersion, 5136)
+    assert.equal(registry('26.4.1').version.version, 779)
+    assert.equal(data('26.4.1').version.dataVersion, 5141)
+  })
+
+  it('selects protocol 779 when the server version is detected automatically', () => {
+    const { EventEmitter } = require('node:events')
+    const client = new EventEmitter()
+    client.version = '26.4.1'
+    client.end = () => {}
+    const bot = require('..').createBot({ client, loadInternalPlugins: false })
+
+    assert.equal(bot.version, '26.4.1')
+    assert.equal(bot.protocolVersion, 779)
+  })
+})
+
 function createBot (version) {
   const bot = new EventEmitter()
   bot.version = version
@@ -38,6 +63,30 @@ function overTheWire (bot, name, params) {
 
 for (const version of ['26.4', '26.4.1']) {
   describe(`${version}v gameplay packets`, () => {
+    it('uses a fresh prediction sequence for every boat placement', async () => {
+      const bot = createBot(version)
+      bot.entity = { yaw: 0, pitch: 0 }
+      Object.defineProperty(bot, 'heldItem', { get: () => ({ name: 'oak_boat' }) })
+      let nextSequence = 0
+      bot._nextSequence = () => ++nextSequence
+      bot._genericPlace = async () => {
+        bot._client.write('use_item_on', { sequence: bot._nextSequence() })
+        return new Vec3(0, 64, 0)
+      }
+      require('../lib/plugins/place_entity')(bot)
+
+      async function placeBoat () {
+        const placing = bot.placeEntity(new Vec3(0, 63, 0), new Vec3(0, 1, 0))
+        await new Promise(resolve => setImmediate(resolve))
+        bot.emit('entitySpawn', { name: 'oak_boat', position: new Vec3(0, 65, 0) })
+        await placing
+      }
+
+      await placeBoat()
+      await placeBoat()
+      assert.deepEqual(bot.writes.filter(packet => packet.name === 'use_item').map(packet => packet.data.sequence), [2, 4])
+    })
+
     it('tracks batched relative movement, absolute head rotation and LP velocity', () => {
       const bot = createBot(version)
       require('../lib/plugins/entities')(bot)
@@ -185,6 +234,7 @@ for (const version of ['26.4', '26.4.1']) {
 
     it('aims and interacts at the same relative point without changing the supplied world position', async () => {
       const bot = createBot(version)
+      bot.getControlState = () => true
       require('../lib/plugins/inventory')(bot, {})
       const entity = { id: 17, height: 0.5, position: new Vec3(1, 64, 3) }
       const point = entity.position.offset(0, 0.125, 0)
@@ -196,6 +246,8 @@ for (const version of ['26.4', '26.4.1']) {
       const [first, second] = decodeWrites(bot)
       assert.ok(Math.abs(first.location.y - 0.25) < 0.0001)
       assert.ok(Math.abs(second.location.y - 0.125) < 0.0001)
+      assert.equal(first.sneaking, true)
+      assert.equal(second.sneaking, true)
     })
 
     it('acknowledges the latest teleport with its resolved position and rotation', async () => {
@@ -218,7 +270,8 @@ for (const version of ['26.4', '26.4.1']) {
 
     it('uses native destroy and release actions while keeping older action ids', () => {
       const ids = require('../lib/playerActionIds').getPlayerActionIds
-      assert.deepEqual(ids(createBot(version)), { start: 0, abort: 2, finish: 3, releaseUseItem: 6 })
+      assert.deepEqual(ids(createBot(version)), { start: 0, abort: 2, finish: 3, releaseUseItem: 6, cancelUseItem: 7 })
+      assert.deepEqual(ids(createBot('26.3')), { start: 0, abort: 2, finish: 3, releaseUseItem: 6 })
       assert.deepEqual(ids(createBot('26.1')), { start: 0, abort: 1, finish: 2, releaseUseItem: 5 })
     })
 
@@ -237,10 +290,13 @@ for (const version of ['26.4', '26.4.1']) {
       const bot = createBot(version)
       require('../lib/plugins/chat')(bot, {})
       const messages = []
+      const actionBars = []
       bot.on('messagestr', (message, position) => messages.push([message, position]))
+      bot.on('actionBar', message => actionBars.push(message.toString()))
       bot._client.emit('systemChat', { positionId: 1, formattedMessage: '{"text":"Hello"}' })
       bot._client.emit('systemChat', { positionId: 2, formattedMessage: '{"text":"Selected"}' })
       assert.deepEqual(messages, [['Hello', 'system'], ['Selected', 'game_info']])
+      assert.deepEqual(actionBars, ['Selected'])
     })
 
     it('uses the world-clock registry outside the overworld and advances long ticks', () => {
@@ -250,6 +306,7 @@ for (const version of ['26.4', '26.4.1']) {
       bot._client.emit('registry_data', { id: 'minecraft:world_clock', entries: [{ key: 'pack:custom' }, { key: 'minecraft:overworld' }] })
       bot._client.emit('update_time', { age: [1, -1], clockUpdates: [{ id: 1, totalTicks: 1n << 54n, rate: 1, partialTick: 0 }] })
       bot.emit('physicsTick')
+      assert.deepEqual(Object.keys(bot.time.clocks), ['overworld'])
       assert.equal(bot.time.bigAge, 8589934591n)
       assert.equal(bot.time.bigTime, (1n << 54n) + 1n)
     })
@@ -284,6 +341,26 @@ for (const version of ['26.4', '26.4.1']) {
       assert.equal(observed, 101)
     })
 
+    it('exposes server ability flags and flying speeds for physics and plugins', () => {
+      const bot = createBot(version)
+      require('../lib/plugins/entities')(bot)
+      bot._client.emit('login', { entityId: 23 })
+      let observed
+      bot.once('playerAbilities', abilities => { observed = abilities })
+      bot._client.emit('abilities', { flags: 0x0f, flyingSpeed: 0.12, walkingSpeed: 0.1 })
+
+      assert.deepEqual(observed, {
+        invulnerable: true,
+        flying: true,
+        canFly: true,
+        creativeMode: true,
+        flyingSpeed: 0.12,
+        walkingSpeed: 0.1
+      })
+      assert.equal(bot.entity.flying, true)
+      assert.equal(bot.entity.flyingSpeed, 0.12)
+    })
+
     it('keeps the complete synchronized trim registry entries', () => {
       const bot = createBot(version)
       require('../lib/plugins/inventory')(bot, {})
@@ -300,9 +377,12 @@ for (const version of ['26.4', '26.4.1']) {
       const Item = require('prismarine-item')(bot.registry)
       const item = new Item(bot.registry.itemsByName.iron_pickaxe.id, 1)
       item.components.push({ type: 'damage', data: 3 })
+      let cursorUpdates = 0
+      bot.currentWindow.once('setCursorItem', () => { cursorUpdates++ })
       bot._client.emit('set_cursor_item', { contents: Item.toNotch(item) })
       assert.equal(bot.currentWindow.selectedItem, bot.inventory.selectedItem)
       assert.deepEqual(bot.inventory.selectedItem.components, item.components)
+      assert.equal(cursorUpdates, 1)
       assert.equal(typeof Item.toHashedNotch(bot.inventory.selectedItem).components[0].hash, 'number')
       bot._client.emit('set_cursor_item', { contents: Item.toNotch(null) })
       assert.equal(bot.inventory.selectedItem, null)

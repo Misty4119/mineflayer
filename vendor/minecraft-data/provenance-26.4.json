@@ -1,0 +1,12 @@
+{
+  "minecraftVersion": "26.4",
+  "protocolVersion": 778,
+  "dataVersion": 5136,
+  "sourceRepository": "https://github.com/PrismarineJS/minecraft-data",
+  "sourceCommit": "72ce2fed83b05b20002284f038185f560abbea4c",
+  "sourcePullRequests": [1358, 1359, 1373],
+  "generator": "PrismarineJS minecraft-data-generator, feat/26.4-entity-metadata",
+  "generatorCommit": "00ad6baee6449189f4f4d97b4129584537331099",
+  "officialDataGeneration": "Minecraft Java 26.4 isolated server",
+  "generatedAt": "2026-12-29"
+}

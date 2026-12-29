@@ -17,7 +17,7 @@ First time using Node.js? You may want to start with the [tutorial](tutorial.md)
 
 ## Features
 
- * Supports Minecraft 1.8 to 26.3 in this source tree (1.8, 1.9, 1.10, 1.11, 1.12, 1.13, 1.14, 1.15, 1.16, 1.17, 1.18, 1.19, 1.20, 1.21, 1.21.9, 1.21.11, 26.1, 26.2, 26.3) <!--version-->
+ * Tested-version list includes Minecraft 1.8 to 26.4.1 (1.8, 1.9, 1.10, 1.11, 1.12, 1.13, 1.14, 1.15, 1.16, 1.17, 1.18, 1.19, 1.20, 1.21, 1.21.9, 1.21.11, 26.1, 26.2, 26.3, 26.4, 26.4.1) <!--version-->
  * Entity knowledge and tracking.
  * Block knowledge. You can query the world around you. Milliseconds to find any block.
  * Physics and movement - handle all bounding boxes
@@ -57,8 +57,9 @@ This file is the canonical README. The root README.md is ignored and generated f
 - [Contribution guide](CONTRIBUTING.md)
 - [26.2 research and limits](minecraft-26.2-research.md)
 - [26.3 research and limits](minecraft-26.3-research.md)
+- [26.4.1 research and limits](minecraft-26.4-research.md)
 
-The master source tree includes Java 26.2 (protocol 776, data version 4903) and Java 26.3 (protocol 777, data version 5023) compatibility work. This work is newer than the published `mineflayer@4.39.0` package, so an ordinary npm install does not reproduce the source-tree implementation. The validated development topology uses the adjacent node-minecraft-protocol, prismarine-chunk, prismarine-item, and prismarine-physics checkouts plus vendor/minecraft-data; see CONTEXT.md before attempting a cross-repository run. Current test evidence is for offline/local server scenarios; it does not establish Microsoft online-authentication or third-party-server compatibility.
+This source tree contains compatibility work for Java 26.2 (protocol 776, data version 4903), 26.3 (protocol 777, data version 5023), 26.4 (protocol 778, data version 5136), and 26.4.1 (protocol 779, data version 5141). The 26.4.1 work has local offline Vanilla coverage and focused Paper/Canvas beta compatibility probes; see the [research and acceptance record](minecraft-26.4-research.md) for exact test evidence and limits. These changes are newer than the published `mineflayer@4.39.0` package, so an ordinary npm install does not reproduce this source-tree implementation. The development topology uses adjacent node-minecraft-protocol, prismarine-chunk, prismarine-item, prismarine-physics, and prismarine-windows checkouts plus vendor/minecraft-data; see CONTEXT.md before attempting a cross-repository run.
 
 ## Documentation
 
@@ -69,6 +70,7 @@ The master source tree includes Java 26.2 (protocol 776, data version 4903) and 
 | **[api.md](api.md)** <br/>[unstable_api.md](unstable_api.md) | The full API reference |
 | [history.md](history.md) | The changelog for mineflayer |
 | [Minecraft 26.3 research](minecraft-26.3-research.md) | Protocol, data, validation, and compatibility notes for 26.3 |
+| [Minecraft 26.4.1 research](minecraft-26.4-research.md) | Protocol, data, validation, and compatibility notes for 26.4 and 26.4.1 |
 | [examples/](https://github.com/PrismarineJS/mineflayer/tree/master/examples) | Checkout all the mineflayer examples |
 
 

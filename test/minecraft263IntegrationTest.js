@@ -144,6 +144,21 @@ describe('Minecraft 26.3 live protocol adapters', function () {
   })
 
   it('maps the 26.3 swing packet to the stable entitySwingArm event', async function () {
+    const spawned = once(bot, 'entitySpawn')
+    await client.write('spawn_entity', {
+      entityId: 79,
+      objectUUID: '00000000-0000-4000-8000-000000000079',
+      type: bot.registry.entitiesByName.zombie.id,
+      x: 1,
+      y: 64,
+      z: 1,
+      velocity: { x: 0, y: 0, z: 0 },
+      pitch: 0,
+      yaw: 0,
+      headPitch: 0,
+      objectData: 0
+    })
+    assert.strictEqual((await spawned)[0].id, 79)
     const swungEntity = waitForEntityEvent('entitySwingArm', 79)
     await client.write('swing_animation', {
       entityId: 79,
@@ -206,6 +221,9 @@ describe('Minecraft 26.3 live protocol adapters', function () {
       x: 3.5,
       y: 67,
       z: -2,
+      dx: 0,
+      dy: 0,
+      dz: 0,
       yaw: 90,
       pitch: -10,
       flags: {

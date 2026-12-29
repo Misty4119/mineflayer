@@ -96,6 +96,7 @@
         - [world "blockUpdate" (oldBlock, newBlock)](#world-blockupdate-oldblock-newblock)
         - [world "blockUpdate:(x, y, z)" (oldBlock, newBlock)](#world-blockupdatex-y-z-oldblock-newblock)
       - [bot.entity](#botentity)
+      - [bot.abilities](#botabilities)
       - [bot.entities](#botentities)
       - [bot.username](#botusername)
       - [bot.spawnPoint](#botspawnpoint)
@@ -188,7 +189,8 @@
       - ["health"](#health)
       - ["breath"](#breath)
       - ["entityAttributes" (entity)](#entityattributes-entity)
-      - ["entitySwingArm" (entity)](#entityswingarm-entity)
+      - ["playerAbilities" (abilities)](#playerabilities-abilities)
+      - ["entitySwingArm" (entity, swing?)](#entityswingarm-entity-swing)
       - ["entityHurt" (entity)](#entityhurt-entity)
       - ["entityDead" (entity)](#entitydead-entity)
       - ["entityTaming" (entity)](#entitytaming-entity)
@@ -422,6 +424,8 @@ properties.
 Entities represent players, mobs, and objects. They are emitted
 in many events, and you can access your own entity with `bot.entity`.
 See [prismarine-entity](https://github.com/PrismarineJS/prismarine-entity)
+
+For your own entity, `flying`, `canFly`, `flyingSpeed`, and `walkingSpeed` reflect the latest server abilities packet. `bot.abilities` exposes the same values together with `invulnerable` and `creativeMode`.
 
 #### Player Skin Data
 
@@ -885,6 +889,10 @@ comparison. All listeners receive null for `oldBlock` and `newBlock` and get aut
 Your own entity. See `Entity`.
 
 On 26.4, `bot.cameraEntity` gives the entity the server selected for the spectator camera. It defaults to `bot.entity`.
+
+#### bot.abilities
+
+The most recent server abilities state, or `null` until the server sends it. It includes `invulnerable`, `flying`, `canFly`, `creativeMode`, `flyingSpeed`, and `walkingSpeed`. The values are also copied onto `bot.entity` for physics and entity-state consumers.
 
 #### bot.entities
 
@@ -1351,9 +1359,13 @@ Fires when your oxygen level change.
 
 Fires when an attribute of an entity changes.
 
-#### "entitySwingArm" (entity)
+#### "playerAbilities" (abilities)
 
-On 26.4 the second argument describes the swing's hand (`main_hand` or `off_hand`), type (`none`, `whack`, or `stab`), and duration in ticks.
+Fires when the server updates the bot's abilities. `abilities` has `invulnerable`, `flying`, `canFly`, `creativeMode`, `flyingSpeed`, and `walkingSpeed`. In 26.4 and later, the physics plugin uses the server's `flying` state and speed for movement simulation.
+
+#### "entitySwingArm" (entity, swing?)
+
+Fires when an entity swings an arm. On 26.3 and later, the optional second argument describes the swing's hand (`main_hand` or `off_hand`), type (`none`, `whack`, or `stab`), and duration in ticks.
 #### "entityHurt" (entity)
 #### "entityDead" (entity)
 #### "entityTaming" (entity)

@@ -1,0 +1,17 @@
+{
+  "minecraftVersion": "26.4.1",
+  "protocolVersion": 779,
+  "dataVersion": 5141,
+  "sourceRepository": "https://github.com/PrismarineJS/minecraft-data",
+  "sourceCommit": "72ce2fed83b05b20002284f038185f560abbea4c",
+  "sourcePullRequests": [1358, 1359, 1373],
+  "generator": "PrismarineJS minecraft-data-generator, feat/26.4-entity-metadata",
+  "generatorCommit": "00ad6baee6449189f4f4d97b4129584537331099",
+  "officialDataGeneration": "Minecraft Java 26.4.1 isolated server",
+  "generatedAt": "2026-12-29",
+  "schemaNotes": [
+    "The 26.4.1 protocol and version data are separate; shared gameplay data maps to the complete 26.4 dataset.",
+    "Protocol YAML was compiled into protocol.json with the entity-look field order correction from PR 1373.",
+    "The Prismarine dataset was cross-checked against the official generator output; enchantments.json includes Prismarine-specific supportedItems and rarity fields."
+  ]
+}

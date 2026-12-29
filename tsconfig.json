@@ -4,6 +4,7 @@
       "strictNullChecks": true
     },
     "files": [
-      "index.d.ts"
+      "index.d.ts",
+      "test/types/minecraft264-api.ts"
     ]
 }

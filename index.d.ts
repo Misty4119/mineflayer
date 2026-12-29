@@ -8,7 +8,15 @@ import { Recipe } from 'prismarine-recipe'
 import { Block } from 'prismarine-block'
 import { Entity } from 'prismarine-entity'
 declare module 'prismarine-entity' {
-  interface Entity { objectData?: number }
+  interface Entity {
+    objectData?: number
+    invulnerable?: boolean
+    flying?: boolean
+    canFly?: boolean
+    creativeMode?: boolean
+    flyingSpeed?: number
+    walkingSpeed?: number
+  }
 }
 import { ChatMessage } from 'prismarine-chat'
 import { world } from 'prismarine-world'
@@ -83,7 +91,8 @@ export interface BotEvents {
   death: () => Promise<void> | void
   health: () => Promise<void> | void
   breath: () => Promise<void> | void
-  entitySwingArm: (entity: Entity) => Promise<void> | void
+  playerAbilities: (abilities: PlayerAbilities) => Promise<void> | void
+  entitySwingArm: (entity: Entity, swing?: { hand: 'main_hand' | 'off_hand', type?: 'none' | 'whack' | 'stab', duration?: number }) => Promise<void> | void
   entityHurt: (entity: Entity, source: Entity) => Promise<void> | void
   entityDead: (entity: Entity) => Promise<void> | void
   entityTaming: (entity: Entity) => Promise<void> | void
@@ -204,6 +213,7 @@ export interface Bot extends TypedEmitter<BotEvents> {
   oxygenLevel: number
   physics: PhysicsOptions
   physicsEnabled: boolean
+  abilities: PlayerAbilities | null
   time: Time
   quickBarSlot: number
   inventory: Window<StorageEvents>
@@ -451,6 +461,15 @@ export interface Bot extends TypedEmitter<BotEvents> {
   denyResourcePack: () => void
 
   respawn: () => void
+}
+
+export interface PlayerAbilities {
+  invulnerable: boolean
+  flying: boolean
+  canFly: boolean
+  creativeMode: boolean
+  flyingSpeed: number
+  walkingSpeed: number
 }
 
 export interface simpleClick {
@@ -890,10 +909,6 @@ export class Particle {
   offset: Vec3
   count: number
   movementSpeed: number
-  maxSpeed?: Vec3
-  randomizationType?: string
-  data?: unknown
-  alwaysShow?: boolean
   longDistanceRender: boolean
   maxSpeed: Vec3
   randomizationType: ParticleRandomizationType | undefined

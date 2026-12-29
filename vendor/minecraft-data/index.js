@@ -1,8 +1,8 @@
 const fs = require('fs')
 const path = require('path')
 
-const overlayVersions = ['26.2', '26.3']
-const overlayFiles = [
+const overlayVersions = ['26.2', '26.3', '26.4', '26.4.1']
+const legacyOverlayFiles = [
   'attributes',
   'biomes',
   'blockCollisionShapes',
@@ -23,16 +23,52 @@ const overlayFiles = [
   'tints',
   'version'
 ]
+const minecraft264Files = [
+  'attributes',
+  'biomes',
+  'blockCollisionShapes',
+  'blockLoot',
+  'blocks',
+  'commands',
+  'effects',
+  'enchantments',
+  'entities',
+  'entityLoot',
+  'foods',
+  'instruments',
+  'items',
+  'language',
+  'loginPacket',
+  'mapIcons',
+  'materials',
+  'particles',
+  'protocol',
+  'recipes',
+  'registries',
+  'sounds',
+  'tints',
+  'vanillaRecipes',
+  'version',
+  'windows'
+]
 
 const basePackageRoot = path.dirname(require.resolve('minecraft-data-base/package.json'))
 const baseData = require(path.join(basePackageRoot, 'data.js'))
 for (const overlayVersion of overlayVersions) {
   const sourceRoot = path.join(__dirname, 'pc', overlayVersion)
-  const inherited = baseData.pc[overlayVersion === '26.2' ? '26.1' : '26.2']
-  if (!inherited) throw new Error(`minecraft-data ${overlayVersion === '26.2' ? '26.1' : '26.2'} is required for the ${overlayVersion} package`)
+  const inheritedVersion = {
+    '26.2': '26.1',
+    '26.3': '26.2',
+    '26.4': '26.3',
+    '26.4.1': '26.4'
+  }[overlayVersion]
+  const inherited = baseData.pc[inheritedVersion]
+  if (!inherited) throw new Error(`minecraft-data ${inheritedVersion} is required for the ${overlayVersion} package`)
 
   const data = { ...inherited }
-  for (const file of overlayFiles) {
+  const files = overlayVersion === '26.4' ? minecraft264Files :
+    (overlayVersion === '26.4.1' ? ['protocol', 'version'] : legacyOverlayFiles)
+  for (const file of files) {
     const source = path.join(sourceRoot, `${file}.json`)
     if (!fs.existsSync(source)) throw new Error(`Missing bundled Minecraft ${overlayVersion} data: ${source}`)
     data[file] = require(source)
@@ -45,19 +81,13 @@ const sourceRoot = path.join(__dirname, 'pc', latestOverlayVersion)
 const version = require(path.join(sourceRoot, 'version.json'))
 const protocolVersionsFile = path.join(basePackageRoot, 'minecraft-data', 'data', 'pc', 'common', 'protocolVersions.json')
 const protocolVersions = require(protocolVersionsFile)
+const bundledProtocolVersions = require(path.join(__dirname, 'pc', 'common', 'protocolVersions.json'))
 for (const overlayVersion of overlayVersions) {
-  const overlaySourceRoot = path.join(__dirname, 'pc', overlayVersion)
-  const overlayVersionData = require(path.join(overlaySourceRoot, 'version.json'))
-  if (!protocolVersions.some(entry => entry.minecraftVersion === overlayVersion && entry.releaseType === 'release')) {
-    protocolVersions.unshift({
-      minecraftVersion: overlayVersion,
-      version: overlayVersionData.version,
-      dataVersion: overlayVersion === '26.2' ? 4903 : 5023,
-      usesNetty: true,
-      majorVersion: overlayVersion,
-      releaseType: 'release'
-    })
-  }
+  const bundled = bundledProtocolVersions.find(entry => entry.minecraftVersion === overlayVersion)
+  if (!bundled) throw new Error(`Missing protocol version metadata for Minecraft ${overlayVersion}`)
+  const index = protocolVersions.findIndex(entry => entry.minecraftVersion === overlayVersion)
+  if (index === -1) protocolVersions.unshift(bundled)
+  else protocolVersions[index] = bundled
 }
 
 const supportedVersionsFile = path.join(basePackageRoot, 'minecraft-data', 'data', 'pc', 'common', 'versions.json')
@@ -68,6 +98,12 @@ for (const overlayVersion of overlayVersions) {
 
 const featuresFile = path.join(basePackageRoot, 'minecraft-data', 'data', 'pc', 'common', 'features.json')
 const features = require(featuresFile)
+const bundledFeatures = require(path.join(__dirname, 'pc', 'common', 'features.json'))
+for (const bundled of bundledFeatures) {
+  const index = features.findIndex(feature => feature.name === bundled.name)
+  if (index === -1) features.push(bundled)
+  else features[index] = bundled
+}
 const addVersionFeature = (name, description, versions = overlayVersions) => {
   const feature = features.find(entry => entry.name === name)
   if (feature) {

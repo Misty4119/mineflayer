@@ -74,7 +74,7 @@ npm run mocha_test -- -g "mineflayer_external 1.20.4v.*time"
 
 ### Current protocol checks
 
-Java 26.2 uses protocol 776 and data version 4903. Java 26.3 uses protocol 777 and data version 5023. The focused 26.3 suites exercise the current source-tree implementation; `npm install mineflayer` alone does not reproduce this fork's local sibling dependencies and vendored data.
+Java 26.2 uses protocol 776 and data version 4903. Java 26.3 uses protocol 777 and data version 5023. Java 26.4 uses protocol 778 and data version 5136; 26.4.1 uses protocol 779 and data version 5141. The focused 26.4/26.4.1 suites exercise this source-tree implementation; `npm install mineflayer` alone does not reproduce this fork's local sibling dependencies and vendored data.
 
 ```bash
 # Lint the source and Markdown
@@ -86,8 +86,14 @@ npm run mocha_test -- test/internalTest.js
 # Focused protocol 777 tests
 npm run mocha_test -- test/minecraft263Test.js test/minecraft263IntegrationTest.js
 
+# Focused protocol 778/779 and entity-action compatibility tests
+npm run mocha_test -- test/minecraft264IntegrationTest.js test/gameplay26Test.js test/entityActionCompatibilityTest.js
+
 # Offline Vanilla 26.3 integration suite (requires the matching local server)
 npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.3v'
+
+# Offline Vanilla 26.4.1 integration suite (requires the matching local server)
+npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.4.1v'
 
 # Protocol 776 inventory regression
 npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.2v.*playerInventory'
