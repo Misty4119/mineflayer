@@ -1,0 +1,70 @@
+# Agent harness
+
+The agent harness runs independent case functions with per-client identity, lifecycle, timeout, event and log capture, output directories, and class-specific concurrency limits. It uses only Node.js built-ins and a runner supplied by the caller.
+
+## Run cases from JSON
+
+The example config uses three different offline player names and one shared local server. It does not contain account credentials. Start a disposable offline server separately, then run:
+
+```powershell
+node tools/agent-harness/cli.js --config tools/agent-harness/examples/parallel-clients.json
+```
+
+Run one configured case, or rerun only failed and timed out cases recorded in `results.json`:
+
+```powershell
+node tools/agent-harness/cli.js --config tools/agent-harness/examples/parallel-clients.json --case builder-west
+node tools/agent-harness/cli.js --config tools/agent-harness/examples/parallel-clients.json --failed
+```
+
+The CLI writes a batch `results.json` plus `events.jsonl`, `logs.jsonl`, and `result.json` under a separate `outputDir/<case-id>/attempt-N/` directory for every attempt. The batch result has `schemaVersion`, run timestamps, and a `results` array that another agent can read. A nonzero exit code reports a failed, timed out, cancelled, or invalid run.
+
+`limits.headless` and `limits.rendered` are independent positive integer caps. Each defaults to 1 when omitted. Configure them for the machine and workload that will run the cases; the harness does not guess CPU, memory, GPU, or VRAM capacity. Cases in one class queue when that class reaches its limit, while cases in the other class may continue.
+
+The included Mineflayer example is headless. A case should use the `rendered` class only when its runner actually owns a renderer; the scheduler contract is ready for such an adapter, but this harness does not provide one.
+
+Each case needs a stable `id` and distinct `identity` label. Use a nonsecret label there; do not use an account name or email address. Output is isolated by case ID and attempt. Add secret field names to `secretKeys`; common token, password, key, cookie, and authorization names are redacted automatically from captured values and inline log text. Do not place credentials in a config or log. The harness does not copy the config into output.
+
+## Programmatic API
+
+```js
+const { AgentHarnessManager } = require('./tools/agent-harness')
+
+async function main () {
+  const manager = new AgentHarnessManager({
+    cases: [
+      { id: 'case-a', identity: 'Agent A', class: 'headless', timeoutMs: 30000 },
+      { id: 'case-b', identity: 'Agent B', class: 'rendered', timeoutMs: 60000 }
+    ],
+    outputDir: './agent-output',
+    limits: { headless: 2, rendered: 1 },
+    runner: async (spec, context) => {
+      context.log('info', 'case started', { id: spec.id })
+      context.emitEvent('ready', { id: context.id })
+      return { ok: true }
+    }
+  })
+
+  manager.startAll()
+  await manager.waitForIdle()
+  return manager.getResult('case-a')
+}
+
+main().then(console.log)
+```
+
+Use `startCase(id)`, `getStatus(id)`, `getResult(id)`, `cancel(id)`, and `retry(id)` to manage one case. Retry is allowed for `failed` or `timed_out` cases. A runner receives its case spec and a context with `signal`, `outputDir`, `emitEvent`, `log`, `listen`, `onAbort`, `setTimeout`, `setInterval`, `registerCleanup`, and `ownChild`. The manager removes registered listeners and timers, runs cleanup callbacks in reverse order, and terminates child processes passed to `ownChild` when the case settles. The CLI also calls manager cleanup on SIGINT and SIGTERM.
+
+## Shared-server coordination
+
+Use separate player identities and case output paths for each client. Cases that mutate global server time, weather, game rules, or reset a world must be serialized or use separate servers. Multiple clients working in the same scene need explicit synchronization points and timeouts in their runner logic; the scheduler does not infer scene ownership or coordinate gameplay actions.
+
+## Test and lint
+
+The focused tests use fake runners and never start a Minecraft server:
+
+```powershell
+node --test tools/agent-harness/test/*.test.js
+npx standard tools/agent-harness
+npx standard-markdown tools/agent-harness/README.md
+```
