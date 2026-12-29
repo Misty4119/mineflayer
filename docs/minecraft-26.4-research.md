@@ -40,7 +40,7 @@ The local data and protocol fixtures target the exact 26.4 and 26.4.1 tuples. Co
 
 The final source-tree evidence recorded on 2026-12-29 includes:
 
-- Mineflayer lint and TypeScript declaration compilation passed.
+- Mineflayer lint and the public TypeScript contract check (`npx tsc --noEmit --skipLibCheck -p tsconfig.json`) passed. The unskipped root-config check reports errors in transitive dependency declarations; this boundary is captured in the HTML report.
 - The combined internal, gameplay, protocol-resource-limit, 26.3 regression, and 26.4/26.4.1 compatibility run completed with 973 passing, 77 pending, and 0 failing tests.
 - The final `node-minecraft-protocol` package suite completed with 7,349 passing, 79 pending, and 0 failing tests; lint passed. The suite covers 26.4.1 login-option rejection without credentials, bundle packet decoding, and the supported older protocol matrix.
 - The `prismarine-chunk` package suite completed with 402 passing and 0 failing tests; lint passed. This includes 26.4.1 Java chunk, palette, light-mask, fluid-count, and oversized-palette cases, plus the Bedrock fixture matrix.
