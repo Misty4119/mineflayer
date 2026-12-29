@@ -1700,7 +1700,7 @@ declare namespace MinecraftData {
     /**
      * id is the shape id of the block converted to a string
      */
-    blockCollisionShapes: { blocks: { [name: string]: number | number[] }; shapes: { [id: string]: [number[]] } }
+    blockCollisionShapes: BlockCollisionShapes
 
     loginPacket: LoginPacket
 

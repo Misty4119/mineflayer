@@ -6,6 +6,7 @@ import ChatMessage, { processNbtMessage } from 'prismarine-chat'
 import * as nbt from 'prismarine-nbt'
 import Registry = require('prismarine-registry')
 import { Compiler, FullPacketParser, ProtoDef } from 'protodef'
+import type { ClientSettings } from 'minecraft-protocol'
 import minecraftData = require('minecraft-data')
 import createWindows from 'prismarine-windows'
 import { Vec3 } from 'vec3'
@@ -16,6 +17,20 @@ const Block = createBlock(registry)
 const Biome = createBiome(registry)
 const protocol = new ProtoDef()
 const compiler = new Compiler.ProtoDefCompiler()
+compiler.addTypes({
+  Read: {
+    byte: ['native', (buffer: Buffer, cursor: number) => ({ value: buffer.readUInt8(cursor), size: 1 })]
+  },
+  Write: {
+    byte: ['native', (value: number, buffer: Buffer, cursor: number) => {
+      buffer.writeUInt8(value, cursor)
+      return cursor + 1
+    }]
+  },
+  SizeOf: {
+    byte: ['native', 1]
+  }
+})
 const windows = createWindows('26.4.1')
 const ChatMessageType = ChatMessage('26.4.1')
 const chat = new ChatMessageType('component type fixture')
@@ -26,6 +41,7 @@ const blockShape: Shape = [0, 0, 0, 1, 1, 1]
 const parsedBiomeName: string | undefined = new Biome(0).name
 const windowTitle: string = windows.createWindow(1, 'minecraft:generic_9x1', 'fixture').title
 const chatText: string = chat.toString()
+const clientSettings: ClientSettings = { particleStatus: 'decreased' }
 
 nbt.addTypesToCompiler('big', compiler)
 protocol.addType('fixture', 'native')
@@ -53,7 +69,8 @@ parser.on('partialReadError', (error) => {
 if (data) {
   const blockId: number = data.blocksByName.stone.id
   const newFeature: boolean = data.supportFeature('teamPacketUsesOptionalColor')
-  void [blockId, newFeature]
+  const secondCollisionBox: Shape | undefined = Object.values(data.blockCollisionShapes.shapes).find(shape => shape.length > 1)?.[1]
+  void [blockId, newFeature, secondCollisionBox]
 }
 
-void [parsedBlockName, blockShape, parsedBiomeName, windowTitle, chatText, originBlockName, customItemComponents, parsedNbtChat, endTagChat, compiledPacket, readSource]
+void [parsedBlockName, blockShape, parsedBiomeName, windowTitle, chatText, clientSettings, originBlockName, customItemComponents, parsedNbtChat, endTagChat, compiledPacket, readSource]
