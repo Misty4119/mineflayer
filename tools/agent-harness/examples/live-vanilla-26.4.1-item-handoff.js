@@ -1,0 +1,135 @@
+'use strict'
+
+function positionSnapshot (position) {
+  if (!position) return null
+  return { x: position.x, y: position.y, z: position.z }
+}
+
+function currentObservedItemPosition (shared, itemObserver) {
+  const observerBot = shared.bots.get('C-hud-packets')
+  const observedEntity = observerBot?.entities?.[itemObserver.entityId]
+  return positionSnapshot(observedEntity?.position || itemObserver.position)
+}
+
+function delay (milliseconds, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason instanceof Error ? signal.reason : new Error('Item approach aborted'))
+    const timer = setTimeout(() => {
+      cleanup()
+      resolve()
+    }, milliseconds)
+    const onAbort = () => {
+      clearTimeout(timer)
+      cleanup()
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Item approach aborted'))
+    }
+    const cleanup = () => signal?.removeEventListener('abort', onAbort)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function approachObservedItem (bot, shared, itemObserver, signal, { timeoutMs = 7000, approachRadius = 0.7 } = {}) {
+  const startedAt = new Date().toISOString()
+  const startedAtMs = Date.now()
+  const startPosition = positionSnapshot(bot.entity?.position)
+  const initialTargetPosition = currentObservedItemPosition(shared, itemObserver)
+  const samples = []
+  let lastSampleAtMs = 0
+  let lastLookAtAtMs = 0
+  let finalPosition = startPosition
+  let finalTargetPosition = initialTargetPosition
+  let finalHorizontalDistance = null
+  const deadline = startedAtMs + timeoutMs
+  const sample = (at, position, targetPosition, horizontalDistance) => {
+    samples.push({ at, position, targetPosition, horizontalDistance })
+  }
+
+  try {
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Item approach aborted')
+      const currentPosition = bot.entity?.position
+      if (!currentPosition) throw new Error('Receiving client lost its entity while approaching the dropped item')
+      const receiverPosition = positionSnapshot(currentPosition)
+      const targetPosition = currentObservedItemPosition(shared, itemObserver)
+      if (!targetPosition) throw new Error('HUD observer has no position for the dropped item')
+      const dx = targetPosition.x - receiverPosition.x
+      const dz = targetPosition.z - receiverPosition.z
+      const horizontalDistance = Math.hypot(dx, dz)
+      const now = Date.now()
+      finalPosition = receiverPosition
+      finalTargetPosition = targetPosition
+      finalHorizontalDistance = horizontalDistance
+      if (!samples.length || now - lastSampleAtMs >= 250 || horizontalDistance <= approachRadius) {
+        sample(new Date(now).toISOString(), receiverPosition, targetPosition, horizontalDistance)
+        lastSampleAtMs = now
+      }
+      if (horizontalDistance <= approachRadius) {
+        return {
+          startedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - startedAtMs,
+          targetEntityId: itemObserver.entityId,
+          initialTargetPosition,
+          finalTargetPosition,
+          startPosition,
+          finalPosition,
+          horizontalDistanceAtStart: Math.hypot(initialTargetPosition.x - startPosition.x, initialTargetPosition.z - startPosition.z),
+          horizontalDistanceAtEnd: horizontalDistance,
+          approachRadius,
+          reachedApproachRadius: true,
+          samples
+        }
+      }
+      if (now - lastLookAtAtMs >= 250) {
+        await bot.lookAt(currentPosition.offset(dx, 0, dz), true)
+        lastLookAtAtMs = Date.now()
+      }
+      bot.setControlState('forward', true)
+      await delay(100, signal)
+    }
+    const error = new Error(`Receiving client did not reach the dropped item approach radius within ${timeoutMs} ms (horizontal distance ${finalHorizontalDistance})`)
+    error.approachDiagnostics = {
+      startedAt,
+      endedAt: new Date().toISOString(),
+      durationMs: Date.now() - startedAtMs,
+      targetEntityId: itemObserver.entityId,
+      initialTargetPosition,
+      finalTargetPosition,
+      startPosition,
+      finalPosition,
+      horizontalDistanceAtStart: Math.hypot(initialTargetPosition.x - startPosition.x, initialTargetPosition.z - startPosition.z),
+      horizontalDistanceAtEnd: finalHorizontalDistance,
+      approachRadius,
+      reachedApproachRadius: false,
+      samples
+    }
+    throw error
+  } catch (error) {
+    if (!error.approachDiagnostics) {
+      error.approachDiagnostics = {
+        startedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Date.now() - startedAtMs,
+        targetEntityId: itemObserver.entityId,
+        initialTargetPosition,
+        finalTargetPosition,
+        startPosition,
+        finalPosition,
+        horizontalDistanceAtStart: initialTargetPosition && startPosition
+          ? Math.hypot(initialTargetPosition.x - startPosition.x, initialTargetPosition.z - startPosition.z)
+          : null,
+        horizontalDistanceAtEnd: finalHorizontalDistance,
+        approachRadius,
+        reachedApproachRadius: false,
+        samples
+      }
+    }
+    throw error
+  } finally {
+    try {
+      bot.setControlState('forward', false)
+    } catch {}
+  }
+}
+
+module.exports = { approachObservedItem, currentObservedItemPosition, positionSnapshot }

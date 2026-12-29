@@ -16,6 +16,11 @@ const {
   processIdentityKey,
   processIdentityMatches
 } = require('./live-vanilla-26.4.1-process-tree')
+const {
+  approachObservedItem,
+  currentObservedItemPosition,
+  positionSnapshot
+} = require('./live-vanilla-26.4.1-item-handoff')
 
 const SERVER_DIRECTORY = 'F:\\Mineflayer-Development\\servers\\vanilla-26.4.1'
 const SERVER_JAR = path.join(SERVER_DIRECTORY, 'server-26.4.1.jar')
@@ -365,6 +370,7 @@ function makeSharedState () {
     scenePromise: null,
     reconnect: null,
     itemObserver: null,
+    itemHandoffDiagnostics: null,
     sceneReadyAt: null
   }
 }
@@ -555,11 +561,84 @@ async function runInventoryCraftCase (spec, context, server, shared) {
   context.emitEvent('inventory-crafting-completed', { item: 'crafting_table', before, after, input: 'oak_planks' })
 
   await raceAbort(shared.handoffReady.arrive(spec.id), signal)
-  await waitForCondition(() => inventoryCount(bot, 'bread') >= 1, {
-    signal,
-    timeoutMs: 20000,
-    label: 'bread transferred from HarnessMover'
+  const itemObserver = await raceAbort(shared.itemObserved.promise, signal)
+  const handoffDiagnostics = {
+    status: 'approaching-observed-item',
+    startedAt: new Date().toISOString(),
+    observer: itemObserver.identity,
+    item: {
+      entityId: itemObserver.entityId,
+      name: itemObserver.name,
+      initialObservedPosition: positionSnapshot(itemObserver.position)
+    },
+    receiver: {
+      identity: spec.identity,
+      inventoryBefore: inventoryCount(bot, 'bread'),
+      startPosition: positionSnapshot(bot.entity?.position),
+      positionAfterApproach: null,
+      positionAtPickup: null
+    },
+    approach: null,
+    collectEvents: [],
+    inventoryAfter: null,
+    error: null
+  }
+  shared.itemHandoffDiagnostics = handoffDiagnostics
+  context.listen(bot, 'playerCollect', (collector, collected) => {
+    const collectEvent = {
+      at: new Date().toISOString(),
+      collectorId: collector?.id ?? null,
+      collectorName: collector?.username ?? null,
+      collectorIsReceiver: collector?.id === bot.entity?.id,
+      collectedId: collected?.id ?? null,
+      collectedName: collected?.name ?? null,
+      collectedPosition: positionSnapshot(collected?.position)
+    }
+    if (!collectEvent.collectorIsReceiver && collectEvent.collectedId !== itemObserver.entityId) return
+    handoffDiagnostics.collectEvents.push(collectEvent)
+    context.emitEvent('same-scene-item-collect-observed', collectEvent)
   })
+
+  try {
+    context.emitEvent('same-scene-item-receiver-approach-started', {
+      itemEntityId: itemObserver.entityId,
+      targetPosition: handoffDiagnostics.item.initialObservedPosition,
+      receiverStartPosition: handoffDiagnostics.receiver.startPosition
+    })
+    handoffDiagnostics.approach = await approachObservedItem(bot, shared, itemObserver, signal)
+    handoffDiagnostics.receiver.positionAfterApproach = positionSnapshot(bot.entity?.position)
+    handoffDiagnostics.status = 'waiting-for-inventory-pickup'
+    context.emitEvent('same-scene-item-receiver-approach-completed', {
+      targetEntityId: itemObserver.entityId,
+      startPosition: handoffDiagnostics.approach.startPosition,
+      finalPosition: handoffDiagnostics.approach.finalPosition,
+      targetPosition: handoffDiagnostics.approach.finalTargetPosition,
+      horizontalDistanceAtStart: handoffDiagnostics.approach.horizontalDistanceAtStart,
+      horizontalDistanceAtEnd: handoffDiagnostics.approach.horizontalDistanceAtEnd,
+      samples: handoffDiagnostics.approach.samples
+    })
+    await waitForCondition(() => inventoryCount(bot, 'bread') >= 1, {
+      signal,
+      timeoutMs: 20000,
+      label: 'bread pickup by the approaching receiver'
+    })
+    handoffDiagnostics.status = 'picked-up'
+    handoffDiagnostics.receiver.inventoryAfter = inventoryCount(bot, 'bread')
+    handoffDiagnostics.receiver.positionAtPickup = positionSnapshot(bot.entity?.position)
+  } catch (error) {
+    handoffDiagnostics.status = 'pickup-failed'
+    handoffDiagnostics.endedAt = new Date().toISOString()
+    handoffDiagnostics.error = error.message
+    if (error.approachDiagnostics) handoffDiagnostics.approach = error.approachDiagnostics
+    handoffDiagnostics.receiver.inventoryAfter = inventoryCount(bot, 'bread')
+    handoffDiagnostics.receiver.positionAfterApproach = positionSnapshot(bot.entity?.position)
+    handoffDiagnostics.item.latestObserverPosition = currentObservedItemPosition(shared, itemObserver)
+    context.emitEvent('same-scene-item-pickup-diagnostics', handoffDiagnostics)
+    context.log('error', 'same-scene item pickup failed', handoffDiagnostics)
+    throw error
+  }
+  handoffDiagnostics.endedAt = new Date().toISOString()
+  context.emitEvent('same-scene-item-pickup-diagnostics', handoffDiagnostics)
   const breadCount = inventoryCount(bot, 'bread')
   context.emitEvent('same-scene-item-handoff-received', { item: 'bread', count: breadCount, from: 'HarnessMover' })
   await raceAbort(shared.handoffFinished.arrive(spec.id), signal)
@@ -586,6 +665,7 @@ async function runInventoryCraftCase (spec, context, server, shared) {
   return {
     inventory: { crafted: 'crafting_table', count: after, input: 'oak_planks', inputCount: 4 },
     itemHandoff: { received: 'bread', count: breadCount, from: 'HarnessMover' },
+    itemHandoffDiagnostics: handoffDiagnostics,
     siblingReconnect: { connectedAtReconnectStart, connectedDuringReconnect, connectedAfterReconnect, connectionSamples, reconnectEndedAt }
   }
 }
@@ -821,73 +901,134 @@ function runBoundedProcess (file, args, timeoutMs, maxOutputBytes = 8 * 1024 * 1
   })
 }
 
-async function getWindowsProcessSnapshot () {
-  const script = [
-    '$rows = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate, Name, ExecutablePath | ForEach-Object {',
-    '  if ($_.CreationDate) {',
-    '    [pscustomobject]@{',
-    '      pid = [int]$_.ProcessId',
-    '      parentPid = [int]$_.ParentProcessId',
-    "      createdAt = $_.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.fffffff')",
-    '      name = [string]$_.Name',
-    '      executablePath = [string]$_.ExecutablePath',
-    '    }',
-    '  }',
-    '})',
-    'ConvertTo-Json -InputObject $rows -Compress -Depth 3'
-  ].join('\n')
-  const result = await runBoundedProcess('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], PROCESS_QUERY_TIMEOUT_MS)
-  if (!result.closeConfirmed) throw new Error('PowerShell process snapshot child exit could not be confirmed')
-  if (result.spawnError) throw new Error(`Could not start PowerShell process snapshot: ${result.spawnError}`)
-  if (result.timedOut) throw new Error('PowerShell process snapshot timed out')
-  if (result.outputExceeded) throw new Error('PowerShell process snapshot exceeded its output limit')
-  if (result.exitCode !== 0) throw new Error(`PowerShell process snapshot failed with code ${result.exitCode}: ${result.stderr.trim()}`)
-  let rows
-  try {
-    rows = JSON.parse(result.stdout.trim())
-  } catch (error) {
-    throw new Error(`Could not parse PowerShell process snapshot: ${error.message}`)
+async function getWindowsProcessSnapshot (tree = null, purpose = 'process-snapshot') {
+  const startedAt = new Date().toISOString()
+  if (tree) {
+    tree.snapshotAttempts++
+    tree.firstSnapshotAttemptAt ||= startedAt
+    tree.lastSnapshotAttemptAt = startedAt
+    tree.lastSnapshotPurpose = purpose
   }
-  if (!Array.isArray(rows)) rows = rows ? [rows] : []
-  return rows.map(row => {
-    const pid = Number(row.pid)
-    const parentPid = Number(row.parentPid)
-    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(parentPid) || parentPid < 0) {
-      throw new Error('PowerShell returned an invalid process ID')
+  try {
+    const script = [
+      '$rows = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate, Name, ExecutablePath | ForEach-Object {',
+      '  if ($_.CreationDate) {',
+      '    [pscustomobject]@{',
+      '      pid = [int]$_.ProcessId',
+      '      parentPid = [int]$_.ParentProcessId',
+      "      createdAt = $_.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.fffffff')",
+      '      name = [string]$_.Name',
+      '      executablePath = [string]$_.ExecutablePath',
+      '    }',
+      '  }',
+      '})',
+      'ConvertTo-Json -InputObject $rows -Compress -Depth 3'
+    ].join('\n')
+    const result = await runBoundedProcess('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], PROCESS_QUERY_TIMEOUT_MS)
+    if (!result.closeConfirmed) throw new Error('PowerShell process snapshot child exit could not be confirmed')
+    if (result.spawnError) throw new Error(`Could not start PowerShell process snapshot: ${result.spawnError}`)
+    if (result.timedOut) throw new Error('PowerShell process snapshot timed out')
+    if (result.outputExceeded) throw new Error('PowerShell process snapshot exceeded its output limit')
+    if (result.exitCode !== 0) throw new Error(`PowerShell process snapshot failed with code ${result.exitCode}: ${result.stderr.trim()}`)
+    let rows
+    try {
+      rows = JSON.parse(result.stdout.trim())
+    } catch (error) {
+      throw new Error(`Could not parse PowerShell process snapshot: ${error.message}`)
     }
-    if (typeof row.createdAt !== 'string' || !/^\d{14}\.\d{7}$/.test(row.createdAt)) {
-      throw new Error(`PowerShell returned an invalid process creation time for PID ${pid}`)
+    if (!Array.isArray(rows)) rows = rows ? [rows] : []
+    const processes = rows.map(row => {
+      const pid = Number(row.pid)
+      const parentPid = Number(row.parentPid)
+      if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(parentPid) || parentPid < 0) {
+        throw new Error('PowerShell returned an invalid process ID')
+      }
+      if (typeof row.createdAt !== 'string' || !/^\d{14}\.\d{7}$/.test(row.createdAt)) {
+        throw new Error(`PowerShell returned an invalid process creation time for PID ${pid}`)
+      }
+      return {
+        pid,
+        parentPid,
+        createdAt: row.createdAt,
+        name: String(row.name || ''),
+        executablePath: String(row.executablePath || '') || null
+      }
+    })
+    if (tree) {
+      tree.snapshotCount++
+      tree.firstSnapshotAt ||= new Date().toISOString()
+      tree.lastSnapshotAt = new Date().toISOString()
+      tree.lastSnapshotError = null
     }
-    return {
-      pid,
-      parentPid,
-      createdAt: row.createdAt,
-      name: String(row.name || ''),
-      executablePath: String(row.executablePath || '') || null
+    return processes
+  } catch (error) {
+    if (tree) {
+      tree.lastSnapshotError = error.message
+      tree.snapshotErrors.push({ at: new Date().toISOString(), purpose, message: error.message })
+      if (tree.snapshotErrors.length > 10) tree.snapshotErrors.shift()
+      if (purpose === 'monitor') {
+        tree.rootIdentityAssessment = {
+          at: new Date().toISOString(),
+          accepted: false,
+          reason: 'process snapshot failed before root identity could be assessed',
+          error: error.message
+        }
+      }
     }
-  })
+    throw error
+  }
 }
 
 async function captureServerProcessTree (server) {
   const tree = server.processTree
-  const rows = await getWindowsProcessSnapshot()
+  const rows = await getWindowsProcessSnapshot(tree, 'monitor')
   const byPid = new Map(rows.map(row => [row.pid, row]))
-  tree.snapshotCount++
-  tree.lastSnapshotAt = new Date().toISOString()
-  tree.lastSnapshotError = null
 
   const rootRow = byPid.get(server.pid)
-  if (!tree.rootIdentity && !tree.rootIdentityConflict && rootRow && isChildRunning(server.child)) {
-    const assessment = assessRootIdentity(rootRow, {
-      expectedPid: server.pid,
+  const assessmentAt = tree.lastSnapshotAt
+  if (!tree.rootIdentity && !tree.rootIdentityConflict) {
+    if (!rootRow) {
+      tree.rootIdentityAssessment = {
+        at: assessmentAt,
+        accepted: false,
+        rootPid: server.pid,
+        runnerPid: process.pid,
+        reason: 'spawned Java PID was absent from this process snapshot'
+      }
+    } else if (!isChildRunning(server.child)) {
+      tree.rootIdentityAssessment = {
+        at: assessmentAt,
+        accepted: false,
+        rootPid: server.pid,
+        runnerPid: process.pid,
+        observed: rootRow,
+        reason: 'direct child exited before its process identity was adopted'
+      }
+    } else {
+      const assessment = assessRootIdentity(rootRow, {
+        expectedPid: server.pid,
+        runnerPid: process.pid,
+        launchedAtMs: server.launchedAtMs,
+        captureWindowMs: ROOT_IDENTITY_CAPTURE_WINDOW_MS
+      })
+      tree.rootIdentityAssessment = { at: assessmentAt, ...assessment, observed: rootRow }
+      if (assessment.accepted) tree.rootIdentity = assessment.identity
+      else tree.rootIdentityConflict = { at: assessmentAt, ...assessment, observed: rootRow }
+    }
+  } else if (tree.rootIdentity) {
+    const matches = processIdentityMatches(rootRow, tree.rootIdentity)
+    tree.rootIdentityAssessment = {
+      at: assessmentAt,
+      accepted: matches,
+      rootPid: server.pid,
       runnerPid: process.pid,
-      launchedAtMs: server.launchedAtMs,
-      captureWindowMs: ROOT_IDENTITY_CAPTURE_WINDOW_MS
-    })
-    if (assessment.accepted) tree.rootIdentity = assessment.identity
-    else tree.rootIdentityConflict = { ...assessment, observed: rootRow }
-  } else if (tree.rootIdentity && rootRow && !processIdentityMatches(rootRow, tree.rootIdentity) && isChildRunning(server.child)) {
-    tree.rootIdentityConflict = { observed: rootRow, expected: tree.rootIdentity }
+      reason: matches ? 'snapshot matched the adopted Java root identity' : 'snapshot did not match the adopted Java root identity',
+      observed: rootRow || null,
+      expected: tree.rootIdentity
+    }
+    if (rootRow && !matches && isChildRunning(server.child)) {
+      tree.rootIdentityConflict = { at: assessmentAt, observed: rootRow, expected: tree.rootIdentity }
+    }
   }
 
   if (!tree.rootIdentity || !processIdentityMatches(rootRow, tree.rootIdentity)) return rows
@@ -946,10 +1087,29 @@ function startProcessTreeMonitor (server) {
   poll().catch(() => {})
 }
 
-async function taskkillProcessTree (identity, phase) {
+function processTreeDiagnostics (tree) {
+  return {
+    snapshotAttempts: tree.snapshotAttempts,
+    successfulSnapshots: tree.snapshotCount,
+    firstSnapshotAttemptAt: tree.firstSnapshotAttemptAt,
+    lastSnapshotAttemptAt: tree.lastSnapshotAttemptAt,
+    firstSnapshotAt: tree.firstSnapshotAt,
+    lastSnapshotAt: tree.lastSnapshotAt,
+    lastSnapshotPurpose: tree.lastSnapshotPurpose,
+    lastSnapshotError: tree.lastSnapshotError,
+    snapshotErrors: [...tree.snapshotErrors],
+    rootIdentityAssessment: tree.rootIdentityAssessment,
+    rootIdentityConflict: tree.rootIdentityConflict,
+    exitPidObservation: tree.exitPidObservation,
+    adoptedRootIdentity: tree.rootIdentity,
+    trackedDescendantCount: tree.descendants.size
+  }
+}
+
+async function taskkillProcessTree (identity, phase, tree) {
   let current
   try {
-    const rows = await getWindowsProcessSnapshot()
+    const rows = await getWindowsProcessSnapshot(tree, `${phase}-identity-precheck`)
     current = rows.find(row => row.pid === identity.pid)
   } catch (error) {
     return {
@@ -1017,8 +1177,28 @@ async function cleanupExitedServerTree (server) {
   if (tree.monitorTimer) clearTimeout(tree.monitorTimer)
   tree.monitorTimer = null
   if (tree.captureInFlight) await tree.captureInFlight.catch(() => {})
+  let rows = await getWindowsProcessSnapshot(tree, 'exit-cleanup-initial')
+  let rootRow = rows.find(row => row.pid === server.pid)
+  const rowsWithRootPidAsParent = rows.filter(row => row.parentPid === server.pid)
+  tree.exitPidObservation = {
+    at: tree.lastSnapshotAt,
+    rootPid: server.pid,
+    rootPidPresent: Boolean(rootRow),
+    rootRow: rootRow || null,
+    rowsWithRootPidAsParent: rowsWithRootPidAsParent.map(row => ({
+      pid: row.pid,
+      createdAt: row.createdAt,
+      name: row.name,
+      executablePath: row.executablePath
+    }))
+  }
   if (!tree.rootIdentity) {
-    return { confirmed: false, error: 'Java root process identity was never captured', actions: tree.cleanupActions }
+    const reason = tree.rootIdentityAssessment?.reason || tree.lastSnapshotError || 'no root identity assessment was recorded'
+    return {
+      confirmed: false,
+      error: `Java root process identity was never captured: ${reason}`,
+      actions: tree.cleanupActions
+    }
   }
   if (tree.rootIdentityConflict) {
     return {
@@ -1029,8 +1209,6 @@ async function cleanupExitedServerTree (server) {
     }
   }
 
-  let rows = await getWindowsProcessSnapshot()
-  let rootRow = rows.find(row => row.pid === tree.rootIdentity.pid)
   if (rootRow?.createdAt === tree.rootIdentity.createdAt) {
     return { confirmed: false, error: `Direct child PID ${tree.rootIdentity.pid} still appears after its exit event`, actions: tree.cleanupActions }
   }
@@ -1052,13 +1230,13 @@ async function cleanupExitedServerTree (server) {
   }
   const roots = [...active.values()].filter(identity => !active.has(identity.parentKey))
   for (const identity of roots) {
-    const action = await taskkillProcessTree(identity, 'tracked-descendant-tree-cleanup')
+    const action = await taskkillProcessTree(identity, 'tracked-descendant-tree-cleanup', tree)
     tree.cleanupActions.push(action)
     if (!action.closeConfirmed || action.status === 'precheck-error' || action.status === 'spawn-error' || action.status === 'output-limit') {
       return { confirmed: false, error: `Could not complete bounded process-tree cleanup for PID ${identity.pid}: ${action.status}`, actions: tree.cleanupActions }
     }
     if (action.status.startsWith('taskkill-exit-') && action.exitCode !== 0) {
-      const recheck = await getWindowsProcessSnapshot()
+      const recheck = await getWindowsProcessSnapshot(tree, 'taskkill-error-verification')
       const stillSameProcess = recheck.some(row => processIdentityMatches(row, identity))
       if (stillSameProcess) {
         return { confirmed: false, error: `taskkill.exe returned ${action.exitCode} for tracked PID ${identity.pid}`, actions: tree.cleanupActions }
@@ -1066,7 +1244,7 @@ async function cleanupExitedServerTree (server) {
     }
   }
 
-  rows = await getWindowsProcessSnapshot()
+  rows = await getWindowsProcessSnapshot(tree, 'exit-cleanup-verification')
   rootRow = rows.find(row => row.pid === tree.rootIdentity.pid)
   const rootStillSame = rootRow?.createdAt === tree.rootIdentity.createdAt
   const remaining = [...tree.descendants.values()].filter(identity => rows.some(row => row.pid === identity.pid && row.createdAt === identity.createdAt))
@@ -1123,9 +1301,18 @@ function launchServer (port, serverWorldDirectory, javaTempDirectory) {
       descendants: new Map(),
       monitorTimer: null,
       captureInFlight: null,
+      snapshotAttempts: 0,
       snapshotCount: 0,
+      firstSnapshotAttemptAt: null,
+      lastSnapshotAttemptAt: null,
+      firstSnapshotAt: null,
       lastSnapshotAt: null,
+      lastSnapshotPurpose: null,
       lastSnapshotError: null,
+      snapshotErrors: [],
+      rootIdentityAssessment: null,
+      rootIdentityConflict: null,
+      exitPidObservation: null,
       cleanupActions: [],
       exitCleanupPromise: null,
       cleanupResult: null
@@ -1152,11 +1339,17 @@ function launchServer (port, serverWorldDirectory, javaTempDirectory) {
     server.processTree.monitorTimer = null
     server.processTree.exitCleanupPromise = cleanupExitedServerTree(server).then(
       result => {
-        server.processTree.cleanupResult = result
-        return result
+        const detailedResult = { ...result, diagnostics: processTreeDiagnostics(server.processTree) }
+        server.processTree.cleanupResult = detailedResult
+        return detailedResult
       },
       error => {
-        const result = { confirmed: false, error: error.message, actions: server.processTree.cleanupActions }
+        const result = {
+          confirmed: false,
+          error: error.message,
+          actions: server.processTree.cleanupActions,
+          diagnostics: processTreeDiagnostics(server.processTree)
+        }
         server.processTree.cleanupResult = result
         return result
       }
@@ -1219,7 +1412,7 @@ async function stopServer (server) {
     if (!exited) {
       const rootIdentity = server.processTree.rootIdentity
       if (rootIdentity) {
-        taskkillFallback = await taskkillProcessTree(rootIdentity, 'direct-child-bounded-fallback')
+        taskkillFallback = await taskkillProcessTree(rootIdentity, 'direct-child-bounded-fallback', server.processTree)
         server.processTree.cleanupActions.push(taskkillFallback)
       } else {
         taskkillFallback = { phase: 'direct-child-bounded-fallback', status: 'identity-unavailable-skipped', pid: server.pid }
@@ -1245,7 +1438,9 @@ async function stopServer (server) {
     if (!exited) throw new Error(`Could not confirm exit of Vanilla server process ${server.pid}`)
   }
   if (isChildRunning(child)) throw new Error(`Vanilla server process ${server.pid} still reports as running`)
-  const processTree = await (server.processTree.exitCleanupPromise || cleanupExitedServerTree(server))
+  const rawProcessTree = await (server.processTree.exitCleanupPromise || cleanupExitedServerTree(server))
+  const processTree = { ...rawProcessTree, diagnostics: processTreeDiagnostics(server.processTree) }
+  server.processTree.cleanupResult = processTree
   if (!processTree.confirmed) {
     throw new Error(`Could not confirm cleanup of Vanilla server process tree: ${processTree.error || 'unknown process-tree state'}`)
   }
@@ -1554,6 +1749,7 @@ async function main () {
     concurrentCaseOverlap: overlap,
     reconnect: shared.reconnect,
     itemObserver: shared.itemObserver,
+    itemHandoff: shared.itemHandoffDiagnostics,
     visualEvidence: {
       class: 'headless',
       renderedScreenshot: false,
