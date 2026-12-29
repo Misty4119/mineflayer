@@ -2,9 +2,12 @@
   "name": "minecraft-data",
   "version": "3.116.0",
   "private": true,
+  "license": "MIT",
   "main": "index.js",
+  "types": "index.d.ts",
   "files": [
     "index.js",
+    "index.d.ts",
     "pc/26.2",
     "pc/26.3",
     "pc/26.4",
