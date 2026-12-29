@@ -451,6 +451,7 @@ function makeSharedState (enduranceDurationMs = 0) {
     },
     bots: new Map(),
     scenePromise: null,
+    sceneTargets: null,
     reconnect: null,
     itemObserver: null,
     itemHandoffDiagnostics: null,
@@ -513,14 +514,15 @@ async function waitForAllSpawnedAndScene (spec, bot, context, shared, server) {
 async function configureScene (server, shared) {
   const targets = new Map([
     ['A-movement-world', { x: 0.5, y: 65, z: 0.5 }],
-    ['B-inventory-craft', { x: 1.5, y: 65, z: 0.5 }],
+    ['B-inventory-craft', { x: 2.5, y: 65, z: 0.5 }],
     ['C-hud-packets', { x: -3.5, y: 65, z: 0.5 }]
   ])
+  shared.sceneTargets = targets
   const commands = [
     'difficulty peaceful',
     'time set noon',
     'gamerule minecraft:advance_time false',
-    'fill -4 64 -4 4 64 4 minecraft:stone',
+    'fill -8 64 -8 8 64 8 minecraft:stone',
     ...[...targets].map(([id, target]) => {
       const identity = CASES.find(spec => spec.id === id)?.identity
       if (!identity) throw new Error(`Missing identity for shared-scene case: ${id}`)
@@ -805,20 +807,65 @@ async function runMovementAndWorldCase (spec, context, server, shared) {
   await raceAbort(shared.handoffReady.arrive(spec.id), signal)
   const bread = bot.inventory.items().find(item => item.name === 'bread')
   assert.ok(bread, 'handoff source must hold the expected bread item')
-  shared.itemTossStarted = {
-    at: new Date().toISOString(),
-    identity: spec.identity,
-    item: bread.name,
-    count: bread.count
+  const receiverTarget = shared.sceneTargets?.get('B-inventory-craft')
+  if (!receiverTarget) throw new Error('Shared scene has no handoff receiver position')
+  const sourcePosition = bot.entity.position
+  const aimTarget = sourcePosition.offset(
+    receiverTarget.x - sourcePosition.x,
+    receiverTarget.y - sourcePosition.y,
+    receiverTarget.z - sourcePosition.z
+  )
+  const outgoingHandoffPackets = []
+  const originalClientWrite = bot._client.write
+  bot._client.write = function (name, params) {
+    const result = originalClientWrite.call(this, name, params)
+    if (['look', 'position_look', 'window_click'].includes(name)) {
+      outgoingHandoffPackets.push({
+        sequence: outgoingHandoffPackets.length,
+        name,
+        yaw: params?.yaw ?? null,
+        pitch: params?.pitch ?? null,
+        at: new Date().toISOString()
+      })
+    }
+    return result
   }
-  context.emitEvent('same-scene-item-toss-started', {
-    item: bread.name,
-    count: bread.count,
-    position: positionSnapshot(bot.entity.position),
-    inventoryCountBefore: inventoryCount(bot, 'bread'),
-    at: shared.itemTossStarted.at
-  })
-  await bot.tossStack(bread)
+  try {
+    await bot.lookAt(aimTarget, false)
+    const aimPacket = outgoingHandoffPackets.filter(packet => packet.name === 'look' || packet.name === 'position_look').at(-1)
+    assert.ok(aimPacket, 'lookAt must write an outgoing look packet before dropping the handoff item')
+    context.emitEvent('same-scene-item-source-aimed-at-receiver', {
+      receiverPosition: receiverTarget,
+      sourcePosition: positionSnapshot(bot.entity.position),
+      yaw: bot.entity.yaw,
+      pitch: bot.entity.pitch,
+      outgoingLookPacket: aimPacket
+    })
+    shared.itemTossStarted = {
+      at: new Date().toISOString(),
+      identity: spec.identity,
+      item: bread.name,
+      count: bread.count
+    }
+    context.emitEvent('same-scene-item-toss-started', {
+      item: bread.name,
+      count: bread.count,
+      position: positionSnapshot(bot.entity.position),
+      inventoryCountBefore: inventoryCount(bot, 'bread'),
+      at: shared.itemTossStarted.at
+    })
+    await bot.tossStack(bread)
+    const firstTossPacket = outgoingHandoffPackets.find(packet => packet.name === 'window_click')
+    assert.ok(firstTossPacket, 'tossStack must write a window_click packet')
+    assert.ok(aimPacket.sequence < firstTossPacket.sequence, 'outgoing look packet must precede the first toss packet')
+    context.emitEvent('same-scene-item-outbound-order-verified', {
+      aimPacket,
+      firstTossPacket,
+      packetNames: outgoingHandoffPackets.map(packet => packet.name)
+    })
+  } finally {
+    bot._client.write = originalClientWrite
+  }
   context.emitEvent('same-scene-item-handoff-attempted', {
     item: 'bread',
     observer: 'HarnessHud',
@@ -1024,6 +1071,33 @@ async function runInventoryCraftCase (spec, context, server, shared) {
     handoffDiagnostics.receiver.inventoryAfter = inventoryCount(bot, 'bread')
     handoffDiagnostics.inventoryAfter = handoffDiagnostics.receiver.inventoryAfter
     handoffDiagnostics.receiver.positionAtPickup = positionSnapshot(bot.entity?.position)
+    const receiverTarget = shared.sceneTargets?.get(spec.id)
+    const collectEvent = handoffDiagnostics.collectEvents.find(event => event.collectorIsReceiver && event.collectedId === itemObserver.entityId)
+    if (!receiverTarget || !collectEvent?.collectedPosition || !itemObserver.velocity) {
+      throw new Error('Handoff direction evidence is incomplete: receiver target, collect position, and item spawn velocity are required')
+    }
+    const aimDx = receiverTarget.x - itemObserver.position.x
+    const aimDz = receiverTarget.z - itemObserver.position.z
+    const horizontalAimLength = Math.hypot(aimDx, aimDz)
+    const horizontalVelocityLength = Math.hypot(itemObserver.velocity.x, itemObserver.velocity.z)
+    const alignment = (itemObserver.velocity.x * aimDx + itemObserver.velocity.z * aimDz) /
+      (horizontalVelocityLength * horizontalAimLength)
+    const pickupDistanceToTarget = Math.hypot(
+      collectEvent.collectedPosition.x - receiverTarget.x,
+      collectEvent.collectedPosition.z - receiverTarget.z
+    )
+    assert.ok(horizontalVelocityLength > 0.001, 'dropped bread spawn must include horizontal velocity')
+    assert.ok(alignment > 0.5, `dropped bread velocity must point toward receiver (alignment ${alignment})`)
+    assert.ok(pickupDistanceToTarget <= 1.5, `bread must be collected near the intended receiver (distance ${pickupDistanceToTarget})`)
+    handoffDiagnostics.direction = {
+      receiverTarget,
+      itemSpawnPosition: positionSnapshot(itemObserver.position),
+      itemInitialVelocity: itemObserver.velocity,
+      horizontalAlignment: alignment,
+      collectPosition: collectEvent.collectedPosition,
+      pickupDistanceToTarget
+    }
+    context.emitEvent('same-scene-item-direction-verified', handoffDiagnostics.direction)
   } catch (error) {
     handoffDiagnostics.status = 'pickup-failed'
     handoffDiagnostics.endedAt = new Date().toISOString()
@@ -1118,11 +1192,13 @@ async function runHudPacketCase (spec, context, server, shared) {
       entityId: entity.id,
       name: entity.name,
       position: entity.position.clone(),
+      velocity: entity.velocity?.clone?.() ?? null,
       spawnedAt: new Date().toISOString()
     })
     context.emitEvent('post-toss-item-spawn-candidate', {
       entityId: entity.id,
       position: positionSnapshot(entity.position),
+      velocity: positionSnapshot(entity.velocity),
       tossStartedAt: shared.itemTossStarted.at
     })
   })
@@ -1146,6 +1222,7 @@ async function runHudPacketCase (spec, context, server, shared) {
       tossStartedAt: shared.itemTossStarted.at,
       ignoredItemSpawnCountBeforeToss: itemSpawnsIgnoredBeforeToss,
       ...pendingItem,
+      velocity: positionSnapshot(pendingItem.velocity),
       itemStack,
       collectEvents: [],
       entityGone: null
