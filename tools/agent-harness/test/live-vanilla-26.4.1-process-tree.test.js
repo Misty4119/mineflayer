@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const test = require('node:test')
 const {
   assessRootIdentity,
+  buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
   processIdentityMatches
 } = require('../examples/live-vanilla-26.4.1-process-tree')
@@ -62,4 +63,31 @@ test('PID reuse beneath the server root is treated as an untracked recursive bra
 
   const found = findUntrackedDescendants(rows, root, tracked)
   assert.deepEqual(found.map(row => row.pid), [200, 300])
+})
+
+test('unconfirmed server exit report preserves process-tree diagnostics and cleanup actions', () => {
+  const diagnostics = {
+    snapshotAttempts: 4,
+    successfulSnapshots: 2,
+    lastSnapshotError: 'process query timed out',
+    rootIdentityAssessment: { accepted: false, reason: 'root not observed' }
+  }
+  const cleanupActions = [{ phase: 'direct-child-bounded-fallback', status: 'timed-out-closed' }]
+  const result = buildUnconfirmedServerCleanup({
+    pid: 123,
+    error: 'Could not confirm exit of Vanilla server process 123',
+    cleanupActions,
+    diagnostics
+  })
+
+  assert.equal(result.stopped, false)
+  assert.equal(result.pid, 123)
+  assert.deepEqual(result.processTree, {
+    confirmed: false,
+    error: 'Could not confirm exit of Vanilla server process 123',
+    actions: cleanupActions,
+    diagnostics
+  })
+  assert.equal(result.processTree.diagnostics, diagnostics)
+  assert.equal(result.processTreeActions, cleanupActions)
 })

@@ -12,6 +12,7 @@ const mineflayer = require('../../../')
 const { AgentHarnessManager } = require('../manager')
 const {
   assessRootIdentity,
+  buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
   processIdentityKey,
   processIdentityMatches
@@ -1669,13 +1670,13 @@ async function main () {
     try {
       serverCleanup = await stopServer(server)
     } catch (error) {
-      serverCleanup = {
-        stopped: false,
+      serverCleanup = buildUnconfirmedServerCleanup({
         pid: server?.pid ?? null,
         error: error.message,
-        processTree: server?.processTree.cleanupResult ?? null,
-        processTreeActions: server?.processTree.cleanupActions ?? []
-      }
+        cleanupResult: server?.processTree.cleanupResult,
+        cleanupActions: server?.processTree.cleanupActions ?? [],
+        diagnostics: server ? processTreeDiagnostics(server.processTree) : null
+      })
       runError ||= { name: 'ServerCleanupError', message: error.message }
     }
     if (serverWorldDirectory && serverCleanup.stopped) {

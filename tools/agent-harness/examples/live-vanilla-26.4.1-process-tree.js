@@ -77,8 +77,24 @@ function findUntrackedDescendants (rows, rootIdentity, trackedDescendants) {
   return [...untrackedByKey.values()]
 }
 
+function buildUnconfirmedServerCleanup ({ pid, error, cleanupResult, cleanupActions = [], diagnostics = null }) {
+  return {
+    stopped: false,
+    pid: pid ?? null,
+    error,
+    processTree: cleanupResult ?? {
+      confirmed: false,
+      error,
+      actions: cleanupActions,
+      diagnostics
+    },
+    processTreeActions: cleanupActions
+  }
+}
+
 module.exports = {
   assessRootIdentity,
+  buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
   processCreationTimeMs,
   processIdentityKey,
