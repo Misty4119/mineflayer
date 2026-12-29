@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { approachObservedItem } = require('../examples/live-vanilla-26.4.1-item-handoff')
+const { approachObservedItem, pulsePickupJump } = require('../examples/live-vanilla-26.4.1-item-handoff')
 
 class FakePosition {
   constructor (x, y, z) {
@@ -82,4 +82,29 @@ test('receiver approach is bounded and exposes position diagnostics on failure',
   assert.equal(approachError.approachDiagnostics.targetEntityId, itemObserver.entityId)
   assert.ok(approachError.approachDiagnostics.samples.length > 0)
   assert.deepEqual(bot.controlStates.at(-1), { name: 'forward', value: false })
+})
+
+test('pickup jump is released after the pulse and records positions', async () => {
+  const bot = makeFakeBot()
+  const diagnostics = await pulsePickupJump(bot, new AbortController().signal, { durationMs: 5, settleMs: 5 })
+
+  assert.deepEqual(bot.controlStates.slice(-2), [
+    { name: 'jump', value: true },
+    { name: 'jump', value: false }
+  ])
+  assert.deepEqual(diagnostics.positionBefore, { x: 1.5, y: 65, z: 0.5 })
+  assert.deepEqual(diagnostics.positionAfter, { x: 1.5, y: 65, z: 0.5 })
+})
+
+test('pickup jump is released if the attempt is aborted', async () => {
+  const bot = makeFakeBot()
+  const abort = new AbortController()
+  const attempt = pulsePickupJump(bot, abort.signal, { durationMs: 1000, settleMs: 5 })
+  abort.abort(new Error('cancel pickup jump'))
+
+  await assert.rejects(attempt, /cancel pickup jump/)
+  assert.deepEqual(bot.controlStates.slice(-2), [
+    { name: 'jump', value: true },
+    { name: 'jump', value: false }
+  ])
 })

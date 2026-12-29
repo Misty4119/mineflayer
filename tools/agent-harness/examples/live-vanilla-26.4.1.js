@@ -21,7 +21,8 @@ const {
 const {
   approachObservedItem,
   currentObservedItemPosition,
-  positionSnapshot
+  positionSnapshot,
+  pulsePickupJump
 } = require('./live-vanilla-26.4.1-item-handoff')
 
 const SERVER_DIRECTORY = 'F:\\Mineflayer-Development\\servers\\vanilla-26.4.1'
@@ -590,6 +591,7 @@ async function runInventoryCraftCase (spec, context, server, shared) {
       positionAtPickup: null
     },
     approach: null,
+    jump: null,
     collectEvents: [],
     inventoryAfter: null,
     error: null
@@ -616,7 +618,7 @@ async function runInventoryCraftCase (spec, context, server, shared) {
       targetPosition: handoffDiagnostics.item.initialObservedPosition,
       receiverStartPosition: handoffDiagnostics.receiver.startPosition
     })
-    handoffDiagnostics.approach = await approachObservedItem(bot, shared, itemObserver, signal)
+    handoffDiagnostics.approach = await approachObservedItem(bot, shared, itemObserver, signal, { approachRadius: 0.2 })
     handoffDiagnostics.receiver.positionAfterApproach = positionSnapshot(bot.entity?.position)
     handoffDiagnostics.status = 'waiting-for-inventory-pickup'
     context.emitEvent('same-scene-item-receiver-approach-completed', {
@@ -628,6 +630,8 @@ async function runInventoryCraftCase (spec, context, server, shared) {
       horizontalDistanceAtEnd: handoffDiagnostics.approach.horizontalDistanceAtEnd,
       samples: handoffDiagnostics.approach.samples
     })
+    handoffDiagnostics.jump = await pulsePickupJump(bot, signal)
+    context.emitEvent('same-scene-item-receiver-jump-attempted', handoffDiagnostics.jump)
     await waitForCondition(() => inventoryCount(bot, 'bread') >= 1, {
       signal,
       timeoutMs: 20000,

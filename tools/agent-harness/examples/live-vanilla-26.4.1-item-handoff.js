@@ -132,4 +132,26 @@ async function approachObservedItem (bot, shared, itemObserver, signal, { timeou
   }
 }
 
-module.exports = { approachObservedItem, currentObservedItemPosition, positionSnapshot }
+async function pulsePickupJump (bot, signal, { durationMs = 150, settleMs = 250 } = {}) {
+  const startedAt = new Date().toISOString()
+  const startedAtMs = Date.now()
+  const positionBefore = positionSnapshot(bot.entity?.position)
+  try {
+    bot.setControlState('jump', true)
+    await delay(durationMs, signal)
+  } finally {
+    try {
+      bot.setControlState('jump', false)
+    } catch {}
+  }
+  await delay(settleMs, signal)
+  return {
+    startedAt,
+    endedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAtMs,
+    positionBefore,
+    positionAfter: positionSnapshot(bot.entity?.position)
+  }
+}
+
+module.exports = { approachObservedItem, currentObservedItemPosition, positionSnapshot, pulsePickupJump }
