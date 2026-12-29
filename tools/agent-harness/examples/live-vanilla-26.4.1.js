@@ -1,0 +1,894 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const { spawn } = require('node:child_process')
+const fs = require('node:fs/promises')
+const net = require('node:net')
+const os = require('node:os')
+const path = require('node:path')
+const mineflayer = require('../../../')
+const { AgentHarnessManager } = require('../manager')
+
+const SERVER_DIRECTORY = 'F:\\Mineflayer-Development\\servers\\vanilla-26.4.1'
+const SERVER_JAR = path.join(SERVER_DIRECTORY, 'server-26.4.1.jar')
+const CASE_TIMEOUT_MS = 120000
+const SERVER_START_TIMEOUT_MS = 120000
+const SERVER_STOP_TIMEOUT_MS = 10000
+const RUN_ID = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`
+const OUTPUT_DIRECTORY = path.join(os.tmpdir(), 'mineflayer-agent-harness', 'live-vanilla-26.4.1', RUN_ID)
+
+const CASES = [
+  { id: 'A-movement-world', identity: 'HarnessMover', class: 'headless', timeoutMs: CASE_TIMEOUT_MS },
+  { id: 'B-inventory-craft', identity: 'HarnessCrafter', class: 'headless', timeoutMs: CASE_TIMEOUT_MS },
+  { id: 'C-hud-packets', identity: 'HarnessHud', class: 'headless', timeoutMs: CASE_TIMEOUT_MS }
+]
+
+function deferred () {
+  let fulfill
+  let fail
+  const promise = new Promise((resolve, reject) => {
+    fulfill = resolve
+    fail = reject
+  })
+  return { promise, resolve: fulfill, reject: fail }
+}
+
+function abortError (signal) {
+  if (signal?.reason instanceof Error) return signal.reason
+  const error = new Error('Live acceptance run was aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function raceAbort (promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError(signal))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup()
+      reject(abortError(signal))
+    }
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      value => {
+        cleanup()
+        resolve(value)
+      },
+      error => {
+        cleanup()
+        reject(error)
+      }
+    )
+  })
+}
+
+function delay (milliseconds, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError(signal))
+    const timer = setTimeout(() => {
+      cleanup()
+      resolve()
+    }, milliseconds)
+    const onAbort = () => {
+      clearTimeout(timer)
+      cleanup()
+      reject(abortError(signal))
+    }
+    const cleanup = () => signal?.removeEventListener('abort', onAbort)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function waitForEvent (emitter, eventName, { signal, timeoutMs, predicate = () => true } = {}) {
+  return new Promise((resolve, reject) => {
+    let timer
+    const cleanup = () => {
+      emitter.removeListener(eventName, onEvent)
+      signal?.removeEventListener('abort', onAbort)
+      if (timer) clearTimeout(timer)
+    }
+    const onEvent = (...args) => {
+      if (!predicate(...args)) return
+      cleanup()
+      resolve(args)
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(abortError(signal))
+    }
+    if (signal?.aborted) return reject(abortError(signal))
+    emitter.on(eventName, onEvent)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        cleanup()
+        reject(new Error(`Timed out waiting for ${eventName} after ${timeoutMs} ms`))
+      }, timeoutMs)
+    }
+  })
+}
+
+function waitForSpawn (bot, signal, timeoutMs = 45000) {
+  return new Promise((resolve, reject) => {
+    let spawned = false
+    const cleanup = () => {
+      bot.removeListener('spawn', onSpawn)
+      bot.removeListener('error', onError)
+      bot.removeListener('end', onEnd)
+      signal.removeEventListener('abort', onAbort)
+      clearTimeout(timer)
+    }
+    const onSpawn = () => {
+      spawned = true
+      cleanup()
+      resolve(bot)
+    }
+    const onError = (error) => {
+      if (spawned) return
+      cleanup()
+      reject(error)
+    }
+    const onEnd = (reason) => {
+      if (spawned) return
+      cleanup()
+      reject(new Error(`Client ended before spawn: ${String(reason)}`))
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(abortError(signal))
+    }
+    if (signal.aborted) return reject(abortError(signal))
+    bot.on('spawn', onSpawn)
+    bot.on('error', onError)
+    bot.on('end', onEnd)
+    signal.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error(`Client did not spawn within ${timeoutMs} ms`))
+    }, timeoutMs)
+  })
+}
+
+async function waitForCondition (predicate, { signal, timeoutMs = 15000, label = 'condition', pollMs = 50 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (signal.aborted) throw abortError(signal)
+    const value = predicate()
+    if (value) return value
+    await delay(Math.min(pollMs, Math.max(1, deadline - Date.now())), signal)
+  }
+  throw new Error(`Timed out waiting for ${label} after ${timeoutMs} ms`)
+}
+
+function makeBarrier (ids) {
+  const expected = new Set(ids)
+  const arrived = new Set()
+  const ready = deferred()
+  return {
+    promise: ready.promise,
+    arrive (id) {
+      if (!expected.has(id)) throw new Error(`Unexpected barrier participant: ${id}`)
+      if (arrived.has(id)) throw new Error(`Duplicate barrier arrival: ${id}`)
+      arrived.add(id)
+      if (arrived.size === expected.size) ready.resolve([...arrived])
+      return ready.promise
+    }
+  }
+}
+
+function makeSharedState () {
+  const caseIds = CASES.map(spec => spec.id)
+  return {
+    abortController: new AbortController(),
+    allSpawned: makeBarrier(caseIds),
+    handoffReady: makeBarrier(caseIds),
+    handoffFinished: makeBarrier(caseIds),
+    beforeReconnect: makeBarrier(caseIds),
+    reconnectStarted: deferred(),
+    reconnectFinished: deferred(),
+    itemObserved: deferred(),
+    bots: new Map(),
+    scenePromise: null,
+    reconnect: null,
+    itemObserver: null,
+    sceneReadyAt: null
+  }
+}
+
+function isConnected (bot) {
+  const client = bot?._client
+  return Boolean(client && !client.ended && client.socket && !client.socket.destroyed)
+}
+
+function inventoryCount (bot, name) {
+  return bot.inventory.items()
+    .filter(item => item.name === name)
+    .reduce((sum, item) => sum + item.count, 0)
+}
+
+function createBot (spec, port, context, shared) {
+  const bot = mineflayer.createBot({
+    host: '127.0.0.1',
+    port,
+    username: spec.identity,
+    version: '26.4.1',
+    auth: 'offline'
+  })
+  context.registerCleanup(() => closeBot(bot))
+  context.listen(bot, 'error', error => context.log('error', 'mineflayer client error', { message: error.message }))
+  context.listen(bot, 'end', reason => context.emitEvent('client-ended', { reason: String(reason) }))
+  shared.bots.set(spec.id, bot)
+  return bot
+}
+
+async function closeBot (bot) {
+  if (!bot?._client || bot._client.ended || bot._client.socket?.destroyed) return
+  let ended
+  try {
+    ended = waitForEvent(bot, 'end', { timeoutMs: 2500 }).catch(() => null)
+    bot.quit('live-acceptance-cleanup')
+    await ended
+  } catch {}
+  if (!bot._client.ended && bot._client.socket && !bot._client.socket.destroyed) {
+    try {
+      bot._client.socket.destroy()
+    } catch {}
+  }
+}
+
+async function waitForAllSpawnedAndScene (spec, bot, context, shared, server) {
+  await raceAbort(shared.allSpawned.arrive(spec.id), shared.abortController.signal)
+  if (!shared.scenePromise) shared.scenePromise = configureScene(server, shared)
+  await raceAbort(shared.scenePromise, shared.abortController.signal)
+  await waitForCondition(() => bot.entity?.position && Number.isFinite(bot.entity.position.x), {
+    signal: shared.abortController.signal,
+    label: `${spec.identity} position`
+  })
+  context.emitEvent('shared-scene-ready', { at: shared.sceneReadyAt })
+}
+
+async function configureScene (server, shared) {
+  const targets = new Map([
+    ['A-movement-world', { x: 0.5, y: 65, z: 0.5 }],
+    ['B-inventory-craft', { x: 1.5, y: 65, z: 0.5 }],
+    ['C-hud-packets', { x: 0.5, y: 65, z: 2.5 }]
+  ])
+  const commands = [
+    'difficulty peaceful',
+    'time set noon',
+    'gamerule doDaylightCycle false',
+    'fill -4 64 -4 4 64 4 minecraft:stone',
+    'tp HarnessMover 0.5 65 0.5',
+    'tp HarnessCrafter 1.5 65 0.5',
+    'tp HarnessHud 0.5 65 2.5',
+    'give HarnessMover minecraft:bread 1',
+    'give HarnessCrafter minecraft:oak_planks 4',
+    'scoreboard objectives add harness dummy',
+    'scoreboard objectives setdisplay sidebar harness',
+    'scoreboard players set HarnessHud harness 26',
+    'bossbar add harness:acceptance {"text":"Headless acceptance"}',
+    'bossbar set harness:acceptance max 100',
+    'bossbar set harness:acceptance value 62',
+    'bossbar set harness:acceptance players @a'
+  ]
+  for (const command of commands) server.sendCommand(command)
+  await waitForCondition(() => [...targets].every(([id, target]) => {
+    const position = shared.bots.get(id)?.entity?.position
+    return position && position.distanceTo(target) < 0.5
+  }), {
+    signal: shared.abortController.signal,
+    timeoutMs: 20000,
+    label: 'all three clients at their shared-scene positions'
+  })
+  shared.sceneReadyAt = new Date().toISOString()
+}
+
+async function runMovementAndWorldCase (spec, context, server, shared) {
+  const signal = shared.abortController.signal
+  let chunksLoaded = 0
+  let bot = createBot(spec, server.port, context, shared)
+  if (bot.world) context.listen(bot.world, 'chunkColumnLoad', () => { chunksLoaded++ })
+  context.onAbort(() => shared.abortController.abort(context.signal.reason))
+  await waitForSpawn(bot, signal)
+  context.emitEvent('spawned', { username: spec.identity, position: bot.entity.position })
+  await waitForAllSpawnedAndScene(spec, bot, context, shared, server)
+
+  const chunk = await waitForCondition(() => bot.world.getColumnAt(bot.entity.position), {
+    signal,
+    label: 'movement client world column'
+  })
+  const floorBlock = bot.blockAt(bot.entity.position.offset(0, -1, 0))
+  assert.ok(floorBlock, 'movement client must have a block observation beneath its feet')
+  assert.equal(floorBlock.name, 'stone', 'shared scene floor must be visible to Mineflayer')
+  const startPosition = bot.entity.position.clone()
+  bot.setControlState('forward', true)
+  try {
+    await delay(700, signal)
+  } finally {
+    bot.setControlState('forward', false)
+  }
+  const movedPosition = bot.entity.position.clone()
+  const movementDistance = startPosition.distanceTo(movedPosition)
+  assert.ok(movementDistance > 0.05, `expected movement over 0.05 blocks, observed ${movementDistance}`)
+  server.sendCommand('tp HarnessMover 0.5 65 0.5')
+  await waitForCondition(() => bot.entity.position.distanceTo({ x: 0.5, y: 65, z: 0.5 }) < 0.5, {
+    signal,
+    label: 'movement client return to item handoff area'
+  })
+  context.emitEvent('movement-and-world-observed', {
+    chunkLoaded: Boolean(chunk),
+    chunkColumnLoadEvents: chunksLoaded,
+    floorBlock: floorBlock.name,
+    startPosition,
+    movedPosition,
+    movementDistance
+  })
+
+  await waitForCondition(() => inventoryCount(bot, 'bread') > 0, {
+    signal,
+    label: 'server-granted handoff bread'
+  })
+  await raceAbort(shared.handoffReady.arrive(spec.id), signal)
+  const bread = bot.inventory.items().find(item => item.name === 'bread')
+  assert.ok(bread, 'handoff source must hold the expected bread item')
+  await bot.tossStack(bread)
+  context.emitEvent('same-scene-item-handoff-attempted', { item: 'bread', observer: 'HarnessHud' })
+  await raceAbort(shared.handoffFinished.arrive(spec.id), signal)
+
+  await raceAbort(shared.beforeReconnect.arrive(spec.id), signal)
+  shared.reconnect = { identity: spec.identity, startedAt: new Date().toISOString() }
+  shared.reconnectStarted.resolve(shared.reconnect.startedAt)
+  context.emitEvent('reconnect-started', { identity: spec.identity, at: shared.reconnect.startedAt })
+  const oldBot = bot
+  await closeBot(oldBot)
+  shared.bots.delete(spec.id)
+  shared.reconnect.disconnectedAt = new Date().toISOString()
+  await delay(900, signal)
+
+  bot = createBot(spec, server.port, context, shared)
+  await waitForSpawn(bot, signal)
+  shared.reconnect.reconnectedAt = new Date().toISOString()
+  shared.reconnectFinished.resolve(shared.reconnect.reconnectedAt)
+  context.emitEvent('client-reconnected', { identity: spec.identity, at: shared.reconnect.reconnectedAt })
+  return {
+    scene: { chunkLoaded: Boolean(chunk), chunkColumnLoadEvents: chunksLoaded, floorBlock: floorBlock.name },
+    movement: { startPosition, movedPosition, distance: movementDistance },
+    itemHandoff: { attempted: true, item: 'bread', recipient: 'HarnessCrafter' },
+    reconnect: shared.reconnect
+  }
+}
+
+async function runInventoryCraftCase (spec, context, server, shared) {
+  const signal = shared.abortController.signal
+  const bot = createBot(spec, server.port, context, shared)
+  context.onAbort(() => shared.abortController.abort(context.signal.reason))
+  await waitForSpawn(bot, signal)
+  context.emitEvent('spawned', { username: spec.identity })
+  await waitForAllSpawnedAndScene(spec, bot, context, shared, server)
+  await waitForCondition(() => inventoryCount(bot, 'oak_planks') >= 4, {
+    signal,
+    label: 'four server-granted oak planks'
+  })
+
+  const before = inventoryCount(bot, 'crafting_table')
+  const table = bot.registry.itemsByName.crafting_table
+  assert.ok(table, '26.4.1 registry must include crafting_table')
+  const recipes = bot.recipesFor(table.id, null, 1, null)
+  assert.ok(recipes.length > 0, 'four oak planks must produce an inventory crafting recipe')
+  await bot.craft(recipes[0], 1, null)
+  const after = inventoryCount(bot, 'crafting_table')
+  assert.equal(after, before + 1, 'crafting operation must add one crafting table')
+  context.emitEvent('inventory-crafting-completed', { item: 'crafting_table', before, after, input: 'oak_planks' })
+
+  await raceAbort(shared.handoffReady.arrive(spec.id), signal)
+  await waitForCondition(() => inventoryCount(bot, 'bread') >= 1, {
+    signal,
+    timeoutMs: 20000,
+    label: 'bread transferred from HarnessMover'
+  })
+  const breadCount = inventoryCount(bot, 'bread')
+  context.emitEvent('same-scene-item-handoff-received', { item: 'bread', count: breadCount, from: 'HarnessMover' })
+  await raceAbort(shared.handoffFinished.arrive(spec.id), signal)
+
+  await raceAbort(shared.beforeReconnect.arrive(spec.id), signal)
+  const connectedAtReconnectStart = isConnected(bot)
+  await raceAbort(shared.reconnectStarted.promise, signal)
+  const connectionSamples = []
+  for (let sample = 0; sample < 4; sample++) {
+    connectionSamples.push({ at: new Date().toISOString(), connected: isConnected(bot) })
+    await delay(100, signal)
+  }
+  const connectedDuringReconnect = isConnected(bot)
+  const reconnectEndedAt = await raceAbort(shared.reconnectFinished.promise, signal)
+  const connectedAfterReconnect = isConnected(bot)
+  assert.ok(connectedAtReconnectStart && connectedDuringReconnect && connectedAfterReconnect, 'inventory client must stay connected throughout the other client reconnect')
+  context.emitEvent('sibling-reconnect-observed', {
+    connectedAtReconnectStart,
+    connectedDuringReconnect,
+    connectedAfterReconnect,
+    connectionSamples,
+    reconnectEndedAt
+  })
+  return {
+    inventory: { crafted: 'crafting_table', count: after, input: 'oak_planks', inputCount: 4 },
+    itemHandoff: { received: 'bread', count: breadCount, from: 'HarnessMover' },
+    siblingReconnect: { connectedAtReconnectStart, connectedDuringReconnect, connectedAfterReconnect, connectionSamples, reconnectEndedAt }
+  }
+}
+
+async function runHudPacketCase (spec, context, server, shared) {
+  const signal = shared.abortController.signal
+  const packetNames = []
+  let observedItem = null
+  const bot = createBot(spec, server.port, context, shared)
+  context.onAbort(() => shared.abortController.abort(context.signal.reason))
+  context.listen(bot._client, 'packet', (data, meta) => {
+    if (['scoreboard_objective', 'scoreboard_display_objective', 'scoreboard_score', 'boss_bar'].includes(meta.name)) {
+      packetNames.push(meta.name)
+      context.emitEvent('hud-packet-observed', { packet: meta.name, action: data.action ?? null })
+    }
+  })
+  context.listen(bot, 'entitySpawn', entity => {
+    if (entity.name !== 'item' || observedItem) return
+    observedItem = { entityId: entity.id, name: entity.name, position: entity.position.clone() }
+    shared.itemObserver = { identity: spec.identity, observedAt: new Date().toISOString(), ...observedItem }
+    shared.itemObserved.resolve(shared.itemObserver)
+  })
+  await waitForSpawn(bot, signal)
+  context.emitEvent('spawned', { username: spec.identity })
+  await waitForAllSpawnedAndScene(spec, bot, context, shared, server)
+  const requiredPackets = ['scoreboard_objective', 'scoreboard_display_objective', 'scoreboard_score', 'boss_bar']
+  await waitForCondition(() => requiredPackets.every(name => packetNames.includes(name)), {
+    signal,
+    timeoutMs: 20000,
+    label: 'scoreboard objective/display/score and bossbar packets'
+  })
+  const scoreboard = bot.scoreboards.harness
+  assert.ok(scoreboard, 'headless scoreboard observer must expose the harness objective')
+  assert.ok(scoreboard.items.some(item => item.name === 'HarnessHud' && item.value === 26), 'scoreboard packet must update the observer score')
+  context.emitEvent('headless-hud-observed', {
+    packetNames: requiredPackets,
+    scoreboard: { name: scoreboard.name, score: 26 },
+    screenshot: false,
+    rendered: false
+  })
+
+  await raceAbort(shared.handoffReady.arrive(spec.id), signal)
+  const itemObserver = await raceAbort(shared.itemObserved.promise, signal)
+  context.emitEvent('same-scene-item-observed', itemObserver)
+  await raceAbort(shared.handoffFinished.arrive(spec.id), signal)
+  await raceAbort(shared.beforeReconnect.arrive(spec.id), signal)
+  const connectedAtReconnectStart = isConnected(bot)
+  await raceAbort(shared.reconnectStarted.promise, signal)
+  const connectionSamples = []
+  for (let sample = 0; sample < 4; sample++) {
+    connectionSamples.push({ at: new Date().toISOString(), connected: isConnected(bot) })
+    await delay(100, signal)
+  }
+  const connectedDuringReconnect = isConnected(bot)
+  const reconnectEndedAt = await raceAbort(shared.reconnectFinished.promise, signal)
+  const connectedAfterReconnect = isConnected(bot)
+  assert.ok(connectedAtReconnectStart && connectedDuringReconnect && connectedAfterReconnect, 'HUD observer must stay connected throughout the other client reconnect')
+  context.emitEvent('sibling-reconnect-observed', {
+    connectedAtReconnectStart,
+    connectedDuringReconnect,
+    connectedAfterReconnect,
+    connectionSamples,
+    reconnectEndedAt
+  })
+  return {
+    hudObservation: {
+      kind: 'headless-packet-observation',
+      renderedScreenshot: false,
+      packetNames: requiredPackets,
+      scoreboard: { name: scoreboard.name, score: 26 },
+      bossbarPacketObserved: packetNames.includes('boss_bar')
+    },
+    sameSceneItemObservation: itemObserver,
+    siblingReconnect: { connectedAtReconnectStart, connectedDuringReconnect, connectedAfterReconnect, connectionSamples, reconnectEndedAt }
+  }
+}
+
+async function runCase (spec, context, server, shared) {
+  try {
+    context.log('info', 'live Vanilla 26.4.1 case started', { identity: spec.identity, host: '127.0.0.1', class: 'headless' })
+    if (spec.id === 'A-movement-world') return await runMovementAndWorldCase(spec, context, server, shared)
+    if (spec.id === 'B-inventory-craft') return await runInventoryCraftCase(spec, context, server, shared)
+    if (spec.id === 'C-hud-packets') return await runHudPacketCase(spec, context, server, shared)
+    throw new Error(`Unknown live acceptance case ${spec.id}`)
+  } catch (error) {
+    shared.abortController.abort(error)
+    throw error
+  }
+}
+
+async function reserveLoopbackPort () {
+  const socket = net.createServer()
+  await new Promise((resolve, reject) => {
+    socket.once('error', reject)
+    socket.listen(0, '127.0.0.1', resolve)
+  })
+  const { port } = socket.address()
+  await new Promise((resolve, reject) => socket.close(error => error ? reject(error) : resolve()))
+  return port
+}
+
+async function verifyServerPreconditions () {
+  if (process.platform !== 'win32') throw new Error('This acceptance runner requires the exact Windows server path F:\\Mineflayer-Development\\servers\\vanilla-26.4.1')
+  const jar = await fs.stat(SERVER_JAR).catch(() => null)
+  if (!jar?.isFile()) throw new Error(`Exact Vanilla 26.4.1 jar is missing: ${SERVER_JAR}`)
+  const sourceEulaPath = path.join(SERVER_DIRECTORY, 'eula.txt')
+  const authorizedEula = await fs.readFile(sourceEulaPath, 'utf8').catch(() => '')
+  if (!/^\s*eula\s*=\s*true\s*$/mi.test(authorizedEula)) {
+    throw new Error(`Refusing to start: existing EULA authorization is missing from ${sourceEulaPath}`)
+  }
+  return { jarSizeBytes: jar.size, authorizedEula }
+}
+
+function serverProperties (port) {
+  return [
+    'accepts-transfers=false',
+    'allow-flight=true',
+    'enable-jmx-monitoring=false',
+    'enable-query=false',
+    'enable-rcon=false',
+    'enable-status=true',
+    'enforce-secure-profile=false',
+    'gamemode=survival',
+    'generate-structures=false',
+    'hardcore=false',
+    'level-name=world',
+    'level-seed=2641',
+    'level-type=minecraft:flat',
+    'max-players=8',
+    'max-tick-time=60000',
+    'online-mode=false',
+    'op-permission-level=4',
+    'pause-when-empty-seconds=0',
+    'server-ip=127.0.0.1',
+    `server-port=${port}`,
+    'spawn-protection=0',
+    'simulation-distance=4',
+    'view-distance=4',
+    'white-list=false',
+    'sync-chunk-writes=true',
+    'management-server-enabled=false',
+    'use-native-transport=false',
+    ''
+  ].join('\n')
+}
+
+function launchServer (port, serverWorldDirectory) {
+  const child = spawn('java', ['-Xms512M', '-Xmx1536M', '-jar', SERVER_JAR, 'nogui'], {
+    cwd: serverWorldDirectory,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe']
+  })
+  const server = {
+    child,
+    port,
+    directory: serverWorldDirectory,
+    pid: child.pid ?? null,
+    launchedAt: new Date().toISOString(),
+    launchedAtMs: Date.now(),
+    endedAt: null,
+    endedAtMs: null,
+    exitCode: null,
+    signalCode: null,
+    spawnError: null,
+    recentOutput: '',
+    ready: deferred()
+  }
+  const onOutput = chunk => {
+    server.recentOutput = `${server.recentOutput}${chunk.toString('utf8')}`.slice(-8000)
+    if (/Done \([\d.]+s\)!/.test(server.recentOutput)) server.ready.resolve(server)
+  }
+  child.stdout.on('data', onOutput)
+  child.stderr.on('data', onOutput)
+  child.once('error', error => {
+    if (child.pid == null) server.spawnError = error
+    server.ready.reject(error)
+  })
+  child.once('exit', (exitCode, signalCode) => {
+    server.endedAt = new Date().toISOString()
+    server.endedAtMs = Date.now()
+    server.exitCode = exitCode
+    server.signalCode = signalCode
+    if (!server.readyResolved) {
+      server.ready.reject(new Error(`Vanilla server exited before ready (code ${exitCode}, signal ${signalCode})`))
+    }
+  })
+  server.ready.promise.then(() => { server.readyResolved = true }, () => {})
+  server.sendCommand = command => {
+    if (child.exitCode != null || child.signalCode != null || !child.stdin.writable) {
+      throw new Error('Vanilla server console is not writable')
+    }
+    child.stdin.write(`${command}\n`)
+  }
+  return server
+}
+
+async function startServer (server, signal) {
+  let timer
+  try {
+    const timeout = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`Vanilla server did not report ready within ${SERVER_START_TIMEOUT_MS} ms`)), SERVER_START_TIMEOUT_MS)
+    })
+    await raceAbort(Promise.race([server.ready.promise, timeout]), signal)
+  } catch (error) {
+    const tail = server.recentOutput.trim().split(/\r?\n/).slice(-5).join('\n')
+    throw new Error(`${error.message}${tail ? `\nServer output tail:\n${tail}` : ''}`)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function waitForChildExit (child, timeoutMs) {
+  if (child.exitCode != null || child.signalCode != null) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const onExit = () => finish(true)
+    const timer = setTimeout(() => finish(false), timeoutMs)
+    const finish = (exited) => {
+      clearTimeout(timer)
+      child.removeListener('exit', onExit)
+      resolve(exited)
+    }
+    child.once('exit', onExit)
+  })
+}
+
+async function stopServer (server) {
+  if (!server) return { stopped: true, reason: 'not-started' }
+  const child = server.child
+  if (server.spawnError && child.pid == null) {
+    return { stopped: true, reason: 'spawn-failed', error: server.spawnError.message }
+  }
+  if (child.exitCode == null && child.signalCode == null) {
+    try {
+      if (child.stdin.writable) child.stdin.write('stop\n')
+    } catch {}
+    let exited = await waitForChildExit(child, SERVER_STOP_TIMEOUT_MS)
+    if (!exited) {
+      try {
+        child.kill('SIGTERM')
+      } catch {}
+      exited = await waitForChildExit(child, 5000)
+    }
+    if (!exited) {
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+      exited = await waitForChildExit(child, 3000)
+    }
+    if (!exited) throw new Error(`Could not confirm exit of Vanilla server process ${server.pid}`)
+  }
+  let resourceUsage = null
+  if (typeof child.resourceUsage === 'function') {
+    try {
+      resourceUsage = child.resourceUsage()
+    } catch (error) {
+      resourceUsage = { unavailableReason: error.message }
+    }
+  }
+  return {
+    stopped: true,
+    pid: server.pid,
+    exitCode: child.exitCode,
+    signalCode: child.signalCode,
+    endedAt: server.endedAt || new Date().toISOString(),
+    uptimeMs: Math.max(0, (server.endedAtMs || Date.now()) - server.launchedAtMs),
+    resourceUsageAvailable: typeof child.resourceUsage === 'function',
+    resourceUsage
+  }
+}
+
+function processSnapshot () {
+  return {
+    at: new Date().toISOString(),
+    nodeVersion: process.version,
+    pid: process.pid,
+    uptimeSeconds: process.uptime(),
+    memoryUsage: process.memoryUsage(),
+    cpuUsage: process.cpuUsage(),
+    resourceUsage: process.resourceUsage(),
+    host: {
+      platform: process.platform,
+      totalMemoryBytes: os.totalmem(),
+      freeMemoryBytes: os.freemem(),
+      loadAverage: os.loadavg()
+    }
+  }
+}
+
+function overlapSummary (results) {
+  const complete = results.filter(result => result.startedAt && result.endedAt)
+  if (complete.length < 2) return { recorded: false, overlap: false, overlapMs: 0, caseIds: [] }
+  const latestStart = Math.max(...complete.map(result => Date.parse(result.startedAt)))
+  const earliestEnd = Math.min(...complete.map(result => Date.parse(result.endedAt)))
+  const overlapMs = Math.max(0, earliestEnd - latestStart)
+  return {
+    recorded: true,
+    overlap: overlapMs > 0,
+    overlapMs,
+    caseIds: overlapMs > 0 ? complete.map(result => result.id) : []
+  }
+}
+
+async function writeRunReport (report) {
+  await fs.mkdir(OUTPUT_DIRECTORY, { recursive: true })
+  await fs.writeFile(path.join(OUTPUT_DIRECTORY, 'live-run.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+}
+
+async function main () {
+  const shared = makeSharedState()
+  const runStartedAt = new Date().toISOString()
+  const nodeMetricsStarted = processSnapshot()
+  let serverWorldDirectory = null
+  let server = null
+  let manager = null
+  let jarSizeBytesAtPreflight = null
+  let results = []
+  let runError = null
+  let serverCleanup = { stopped: false, reason: 'not-started' }
+  let worldCleanup = { removed: false, reason: 'not-created' }
+  let interruptedWith = null
+  const interrupt = signalName => {
+    if (interruptedWith) return
+    interruptedWith = signalName
+    const error = new Error(`Interrupted by ${signalName}`)
+    error.name = 'AbortError'
+    shared.abortController.abort(error)
+  }
+  const onSigint = () => interrupt('SIGINT')
+  const onSigterm = () => interrupt('SIGTERM')
+  process.on('SIGINT', onSigint)
+  process.on('SIGTERM', onSigterm)
+
+  try {
+    const { jarSizeBytes, authorizedEula } = await verifyServerPreconditions()
+    if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
+    jarSizeBytesAtPreflight = jarSizeBytes
+    const port = await reserveLoopbackPort()
+    if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
+    serverWorldDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'mineflayer-vanilla-26.4.1-world-'))
+    await fs.writeFile(path.join(serverWorldDirectory, 'eula.txt'), authorizedEula, 'utf8')
+    await fs.writeFile(path.join(serverWorldDirectory, 'server.properties'), serverProperties(port), 'utf8')
+    server = launchServer(port, serverWorldDirectory)
+    await startServer(server, shared.abortController.signal)
+    process.stdout.write(`Vanilla 26.4.1 ready on 127.0.0.1:${port}; world is disposable.\n`)
+
+    manager = new AgentHarnessManager({
+      cases: CASES,
+      outputDir: OUTPUT_DIRECTORY,
+      timeoutMs: CASE_TIMEOUT_MS,
+      limits: { headless: 3, rendered: 1 },
+      runner: (spec, context) => runCase(spec, context, server, shared)
+    })
+    manager.startAll()
+    results = await manager.waitForIdle()
+  } catch (error) {
+    runError = { name: error.name || 'Error', message: error.message }
+    shared.abortController.abort(error)
+    if (manager) {
+      results = await manager.cleanup().catch(cleanupError => {
+        runError.cleanupError = cleanupError.message
+        return manager.getResults()
+      })
+    }
+  } finally {
+    if (!shared.abortController.signal.aborted) shared.abortController.abort(new Error('Run finished'))
+    if (manager) {
+      results = await manager.cleanup().catch(cleanupError => {
+        runError ||= { name: 'CleanupError', message: cleanupError.message }
+        return manager.getResults()
+      })
+    }
+    try {
+      serverCleanup = await stopServer(server)
+    } catch (error) {
+      serverCleanup = { stopped: false, pid: server?.pid ?? null, error: error.message }
+      runError ||= { name: 'ServerCleanupError', message: error.message }
+    }
+    if (serverWorldDirectory && serverCleanup.stopped) {
+      try {
+        await fs.rm(serverWorldDirectory, { recursive: true, force: true })
+        worldCleanup = { removed: true }
+      } catch (error) {
+        worldCleanup = { removed: false, directory: serverWorldDirectory, error: error.message }
+        runError ||= { name: 'WorldCleanupError', message: error.message }
+      }
+    } else if (serverWorldDirectory) {
+      worldCleanup = { removed: false, directory: serverWorldDirectory, reason: 'server exit was not confirmed' }
+    }
+    process.removeListener('SIGINT', onSigint)
+    process.removeListener('SIGTERM', onSigterm)
+  }
+
+  const nodeMetricsEnded = processSnapshot()
+  const runEndedAt = new Date().toISOString()
+  const overlap = overlapSummary(results)
+  const report = {
+    schemaVersion: 1,
+    runId: RUN_ID,
+    version: '26.4.1',
+    authMode: 'offline',
+    server: {
+      sourceDirectory: SERVER_DIRECTORY,
+      jar: SERVER_JAR,
+      jarSizeBytes: (await fs.stat(SERVER_JAR).catch(() => null))?.size ?? null,
+      host: '127.0.0.1',
+      port: server?.port ?? null,
+      temporaryWorldDirectory: serverWorldDirectory,
+      process: server
+        ? {
+            pid: server.pid,
+            launchedAt: server.launchedAt,
+            endedAt: server.endedAt,
+            exitCode: server.exitCode,
+            signalCode: server.signalCode,
+            uptimeMs: serverCleanup.uptimeMs ?? null,
+            resourceUsageAvailable: serverCleanup.resourceUsageAvailable ?? false,
+            resourceUsage: serverCleanup.resourceUsage ?? null
+          }
+        : null,
+      cleanup: { server: serverCleanup, disposableWorld: worldCleanup }
+    },
+    clients: results.map(result => ({
+      id: result.id,
+      identity: result.identity,
+      state: result.state,
+      startedAt: result.startedAt,
+      endedAt: result.endedAt,
+      outputDir: result.outputDir
+    })),
+    concurrentCaseOverlap: overlap,
+    reconnect: shared.reconnect,
+    itemObserver: shared.itemObserver,
+    visualEvidence: {
+      class: 'headless',
+      renderedScreenshot: false,
+      hudMethod: 'Mineflayer packet and scoreboard state observation',
+      gpuMetricsCollected: false
+    },
+    processMetrics: {
+      nodeStart: nodeMetricsStarted,
+      nodeEnd: nodeMetricsEnded,
+      nodeCpuUsageDelta: process.cpuUsage(nodeMetricsStarted.cpuUsage)
+    },
+    startedAt: runStartedAt,
+    endedAt: runEndedAt,
+    jarSizeBytesAtPreflight,
+    error: runError,
+    interruptedWith,
+    resultsFile: path.join(OUTPUT_DIRECTORY, 'results.json'),
+    outputDirectory: OUTPUT_DIRECTORY
+  }
+  await writeRunReport(report)
+  process.stdout.write(`${JSON.stringify({
+    outputDirectory: OUTPUT_DIRECTORY,
+    resultsFile: report.resultsFile,
+    runReport: path.join(OUTPUT_DIRECTORY, 'live-run.json'),
+    overlap,
+    reconnect: shared.reconnect,
+    states: results.map(result => ({ id: result.id, state: result.state })),
+    serverStopped: serverCleanup.stopped,
+    disposableWorldRemoved: worldCleanup.removed,
+    error: runError
+  }, null, 2)}\n`)
+  if (interruptedWith === 'SIGINT') return 130
+  if (interruptedWith === 'SIGTERM') return 143
+  if (runError || results.some(result => result.state !== 'passed')) return 1
+  return 0
+}
+
+if (require.main === module) {
+  main().then(exitCode => {
+    process.exitCode = exitCode
+  }).catch(error => {
+    process.stderr.write(`live-vanilla-26.4.1: ${error.message}\n`)
+    process.exitCode = 1
+  })
+}
+
+module.exports = { main }

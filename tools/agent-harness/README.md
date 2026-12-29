@@ -59,6 +59,20 @@ Use `startCase(id)`, `getStatus(id)`, `getResult(id)`, `cancel(id)`, and `retry(
 
 Use separate player identities and case output paths for each client. Cases that mutate global server time, weather, game rules, or reset a world must be serialized or use separate servers. Multiple clients working in the same scene need explicit synchronization points and timeouts in their runner logic; the scheduler does not infer scene ownership or coordinate gameplay actions.
 
+## Live Vanilla 26.4.1 acceptance run
+
+On the authorized Windows development machine, run the live headless acceptance runner with one command:
+
+```powershell
+node tools/agent-harness/examples/live-vanilla-26.4.1.js
+```
+
+It requires `F:\Mineflayer-Development\servers\vanilla-26.4.1\server-26.4.1.jar` and an existing `eula=true` authorization in that directory. It fails before launch if either precondition is missing. The runner reads the jar and EULA file, creates a fresh offline server world in the OS temp directory, binds only to `127.0.0.1`, and starts three local identities concurrently through `AgentHarnessManager`. It does not use credentials, download a server, or connect to a public server.
+
+The cases record movement and chunk/block observations, craft a crafting table from server-granted planks, and inspect scoreboard/bossbar packets. The third case is explicitly headless packet/state observation; it does not produce a rendered screenshot or GPU metrics. The run also attempts a same-scene bread handoff observed by the third client and reconnects the movement client while the other two record their connection state. Manager `startedAt`/`endedAt` values are used to calculate case overlap.
+
+Per-case `result.json` files, event/log JSONL files, batch `results.json`, and `live-run.json` are written beneath the printed OS temp output directory. Each case owns and closes its bot connections. The supervisor sends the server `stop` command, escalates to process termination if needed, confirms process exit, and then removes the unique temporary world. If process exit cannot be confirmed, it preserves the world directory and reports its path instead of deleting files still owned by the server.
+
 ## Test and lint
 
 The focused tests use fake runners and never start a Minecraft server:
