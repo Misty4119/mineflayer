@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { approachObservedItem, pulsePickupJump } = require('../examples/live-vanilla-26.4.1-item-handoff')
+const { approachObservedItem, pulsePickupJump, shouldObserveHandoffItemSpawn, summarizeDroppedItemStack, confirmsObservedItemPickup } = require('../examples/live-vanilla-26.4.1-item-handoff')
 
 class FakePosition {
   constructor (x, y, z) {
@@ -50,6 +50,48 @@ function makeScene () {
   }
   return { shared, itemObserver }
 }
+
+test('handoff observer ignores setup item spawns until the source starts the toss', () => {
+  const shared = {}
+  const item = { name: 'item' }
+
+  assert.equal(shouldObserveHandoffItemSpawn(shared, item, null), false)
+  shared.itemTossStarted = { at: new Date().toISOString(), item: 'bread' }
+  assert.equal(shouldObserveHandoffItemSpawn(shared, item, null), true)
+  assert.equal(shouldObserveHandoffItemSpawn(shared, { name: 'zombie' }, null), false)
+  assert.equal(shouldObserveHandoffItemSpawn(shared, item, { id: 5 }), false)
+})
+
+test('dropped-item metadata resolves the protocol item ID and count', () => {
+  const bot = {
+    registry: { itemsArray: [{ id: 1090, name: 'bread', displayName: 'Bread' }] }
+  }
+  const entity = {
+    metadata: {
+      8: { itemId: 1090, itemCount: 1, addedComponentCount: 0, components: [], removeComponents: [] }
+    }
+  }
+
+  assert.deepEqual(summarizeDroppedItemStack(bot, entity), {
+    itemId: 1090,
+    name: 'bread',
+    displayName: 'Bread',
+    count: 1,
+    componentTypes: [],
+    hasNbt: false
+  })
+})
+
+test('handoff confirmation requires a receiver collect for the observed entity and an inventory increase', () => {
+  const collectEvents = [
+    { collectedId: 6, collectorIsReceiver: false },
+    { collectedId: 7, collectorIsReceiver: true }
+  ]
+
+  assert.equal(confirmsObservedItemPickup(0, 1, 6, collectEvents), false)
+  assert.equal(confirmsObservedItemPickup(0, 1, 7, collectEvents), true)
+  assert.equal(confirmsObservedItemPickup(1, 1, 7, collectEvents), false)
+})
 
 test('receiver moves to the HUD-observed item and stops inside the approach radius', async () => {
   const bot = makeFakeBot()

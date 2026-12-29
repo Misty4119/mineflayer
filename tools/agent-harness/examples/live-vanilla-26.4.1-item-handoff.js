@@ -5,6 +5,38 @@ function positionSnapshot (position) {
   return { x: position.x, y: position.y, z: position.z }
 }
 
+function shouldObserveHandoffItemSpawn (shared, entity, observedEntity) {
+  return entity?.name === 'item' && !observedEntity && Boolean(shared?.itemTossStarted)
+}
+
+function summarizeDroppedItemStack (bot, entity) {
+  const candidate = entity?.metadata?.[8]
+  if (!candidate || typeof candidate !== 'object') return null
+  const itemId = candidate.itemId ?? candidate.type ?? null
+  const itemDefinition = itemId == null
+    ? null
+    : bot.registry.itemsArray.find(item => item.id === itemId)
+  const components = Array.isArray(candidate.components)
+    ? candidate.components.map(component => component.type ?? component.name ?? null)
+    : candidate.components && typeof candidate.components === 'object'
+      ? Object.keys(candidate.components)
+      : []
+  return {
+    itemId,
+    name: candidate.name ?? itemDefinition?.name ?? null,
+    displayName: candidate.displayName ?? itemDefinition?.displayName ?? null,
+    count: candidate.count ?? candidate.itemCount ?? null,
+    componentTypes: components,
+    hasNbt: candidate.nbt != null || candidate.nbtData != null
+  }
+}
+
+function confirmsObservedItemPickup (inventoryBefore, inventoryAfter, itemEntityId, collectEvents) {
+  return inventoryAfter > inventoryBefore && collectEvents.some(event => (
+    event.collectedId === itemEntityId && event.collectorIsReceiver
+  ))
+}
+
 function currentObservedItemPosition (shared, itemObserver) {
   const observerBot = shared.bots.get('C-hud-packets')
   const observedEntity = observerBot?.entities?.[itemObserver.entityId]
@@ -154,4 +186,4 @@ async function pulsePickupJump (bot, signal, { durationMs = 150, settleMs = 250 
   }
 }
 
-module.exports = { approachObservedItem, currentObservedItemPosition, positionSnapshot, pulsePickupJump }
+module.exports = { approachObservedItem, currentObservedItemPosition, positionSnapshot, pulsePickupJump, shouldObserveHandoffItemSpawn, summarizeDroppedItemStack, confirmsObservedItemPickup }

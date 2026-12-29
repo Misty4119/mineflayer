@@ -22,7 +22,10 @@ const {
   approachObservedItem,
   currentObservedItemPosition,
   positionSnapshot,
-  pulsePickupJump
+  pulsePickupJump,
+  shouldObserveHandoffItemSpawn,
+  summarizeDroppedItemStack,
+  confirmsObservedItemPickup
 } = require('./live-vanilla-26.4.1-item-handoff')
 
 const SERVER_DIRECTORY = 'F:\\Mineflayer-Development\\servers\\vanilla-26.4.1'
@@ -413,6 +416,7 @@ function makeSharedState () {
     reconnectStarted: deferred(),
     reconnectFinished: deferred(),
     itemObserved: deferred(),
+    itemTossStarted: null,
     bots: new Map(),
     scenePromise: null,
     reconnect: null,
@@ -478,16 +482,18 @@ async function configureScene (server, shared) {
   const targets = new Map([
     ['A-movement-world', { x: 0.5, y: 65, z: 0.5 }],
     ['B-inventory-craft', { x: 1.5, y: 65, z: 0.5 }],
-    ['C-hud-packets', { x: 0.5, y: 65, z: 2.5 }]
+    ['C-hud-packets', { x: -3.5, y: 65, z: 0.5 }]
   ])
   const commands = [
     'difficulty peaceful',
     'time set noon',
     'gamerule minecraft:advance_time false',
     'fill -4 64 -4 4 64 4 minecraft:stone',
-    'tp HarnessMover 0.5 65 0.5',
-    'tp HarnessCrafter 1.5 65 0.5',
-    'tp HarnessHud 0.5 65 2.5',
+    ...[...targets].map(([id, target]) => {
+      const identity = CASES.find(spec => spec.id === id)?.identity
+      if (!identity) throw new Error(`Missing identity for shared-scene case: ${id}`)
+      return `tp ${identity} ${target.x} ${target.y} ${target.z}`
+    }),
     'give HarnessMover minecraft:bread 1',
     'give HarnessCrafter minecraft:oak_planks 4',
     'scoreboard objectives add harness dummy',
@@ -523,6 +529,15 @@ async function runMovementAndWorldCase (spec, context, server, shared) {
   const signal = shared.abortController.signal
   let chunksLoaded = 0
   let bot = createBot(spec, server.port, context, shared)
+  context.listen(bot, 'playerCollect', (collector, collected) => {
+    context.emitEvent('source-player-collect-observed', {
+      at: new Date().toISOString(),
+      collectorId: collector?.id ?? null,
+      collectorName: collector?.username ?? null,
+      collectedId: collected?.id ?? null,
+      collectedName: collected?.name ?? null
+    })
+  })
   if (bot.world) context.listen(bot.world, 'chunkColumnLoad', () => { chunksLoaded++ })
   context.onAbort(() => shared.abortController.abort(context.signal.reason))
   await waitForSpawn(bot, signal)
@@ -567,8 +582,39 @@ async function runMovementAndWorldCase (spec, context, server, shared) {
   await raceAbort(shared.handoffReady.arrive(spec.id), signal)
   const bread = bot.inventory.items().find(item => item.name === 'bread')
   assert.ok(bread, 'handoff source must hold the expected bread item')
+  shared.itemTossStarted = {
+    at: new Date().toISOString(),
+    identity: spec.identity,
+    item: bread.name,
+    count: bread.count
+  }
+  context.emitEvent('same-scene-item-toss-started', {
+    item: bread.name,
+    count: bread.count,
+    position: positionSnapshot(bot.entity.position),
+    inventoryCountBefore: inventoryCount(bot, 'bread'),
+    at: shared.itemTossStarted.at
+  })
   await bot.tossStack(bread)
-  context.emitEvent('same-scene-item-handoff-attempted', { item: 'bread', observer: 'HarnessHud' })
+  context.emitEvent('same-scene-item-handoff-attempted', {
+    item: 'bread',
+    observer: 'HarnessHud',
+    inventoryCountAfterToss: inventoryCount(bot, 'bread'),
+    positionAfterToss: positionSnapshot(bot.entity.position)
+  })
+  const sourceClearPosition = { x: 3.5, y: 65, z: 3.5 }
+  server.sendCommand(`tp ${spec.identity} ${sourceClearPosition.x} ${sourceClearPosition.y} ${sourceClearPosition.z}`)
+  await waitForCondition(() => bot.entity.position.distanceTo(sourceClearPosition) < 0.5, {
+    signal,
+    timeoutMs: 10000,
+    label: 'handoff source moving clear of the dropped bread'
+  })
+  context.emitEvent('same-scene-item-source-moved-clear', {
+    identity: spec.identity,
+    position: positionSnapshot(bot.entity.position),
+    targetPosition: sourceClearPosition,
+    breadInventoryCount: inventoryCount(bot, 'bread')
+  })
   await raceAbort(shared.handoffFinished.arrive(spec.id), signal)
 
   await raceAbort(shared.beforeReconnect.arrive(spec.id), signal)
@@ -676,13 +722,43 @@ async function runInventoryCraftCase (spec, context, server, shared) {
     })
     handoffDiagnostics.jump = await pulsePickupJump(bot, signal)
     context.emitEvent('same-scene-item-receiver-jump-attempted', handoffDiagnostics.jump)
-    await waitForCondition(() => inventoryCount(bot, 'bread') >= 1, {
-      signal,
-      timeoutMs: 20000,
-      label: 'bread pickup by the approaching receiver'
-    })
+    let pickupSignal
+    try {
+      pickupSignal = await waitForCondition(() => {
+        if (confirmsObservedItemPickup(
+          handoffDiagnostics.receiver.inventoryBefore,
+          inventoryCount(bot, 'bread'),
+          itemObserver.entityId,
+          handoffDiagnostics.collectEvents
+        )) return 'pickup-confirmed'
+        if (shared.itemObserver?.entityGone) return 'item-entity-gone'
+        return null
+      }, {
+        signal,
+        timeoutMs: 20000,
+        label: 'bread pickup or removal of the observed dropped-item entity'
+      })
+    } catch (error) {
+      error.code = 'HANDOFF_PICKUP_TIMEOUT'
+      throw error
+    }
+    if (pickupSignal === 'item-entity-gone') {
+      await delay(500, signal)
+      const inventoryAfter = inventoryCount(bot, 'bread')
+      if (!confirmsObservedItemPickup(
+        handoffDiagnostics.receiver.inventoryBefore,
+        inventoryAfter,
+        itemObserver.entityId,
+        handoffDiagnostics.collectEvents
+      )) {
+        const error = new Error(`Observed dropped bread entity ${itemObserver.entityId} disappeared without a receiver collect event and inventory increase`)
+        error.code = 'HANDOFF_ITEM_GONE'
+        throw error
+      }
+    }
     handoffDiagnostics.status = 'picked-up'
     handoffDiagnostics.receiver.inventoryAfter = inventoryCount(bot, 'bread')
+    handoffDiagnostics.inventoryAfter = handoffDiagnostics.receiver.inventoryAfter
     handoffDiagnostics.receiver.positionAtPickup = positionSnapshot(bot.entity?.position)
   } catch (error) {
     handoffDiagnostics.status = 'pickup-failed'
@@ -690,9 +766,10 @@ async function runInventoryCraftCase (spec, context, server, shared) {
     handoffDiagnostics.error = error.message
     if (error.approachDiagnostics) handoffDiagnostics.approach = error.approachDiagnostics
     handoffDiagnostics.receiver.inventoryAfter = inventoryCount(bot, 'bread')
+    handoffDiagnostics.inventoryAfter = handoffDiagnostics.receiver.inventoryAfter
     handoffDiagnostics.receiver.positionAfterApproach = positionSnapshot(bot.entity?.position)
     handoffDiagnostics.item.latestObserverPosition = currentObservedItemPosition(shared, itemObserver)
-    if (error.message.includes('bread pickup by the approaching receiver')) {
+    if (['HANDOFF_ITEM_GONE', 'HANDOFF_PICKUP_TIMEOUT'].includes(error.code)) {
       const commands = [
         'execute as HarnessCrafter at @s run data get entity @e[type=minecraft:item,sort=nearest,limit=1]',
         'data get entity HarnessCrafter Pos',
@@ -744,6 +821,8 @@ async function runHudPacketCase (spec, context, server, shared) {
   const signal = shared.abortController.signal
   const packetNames = []
   let observedItem = null
+  let itemSpawnsIgnoredBeforeToss = 0
+  const pendingItemSpawns = new Map()
   const bot = createBot(spec, server.port, context, shared)
   context.onAbort(() => shared.abortController.abort(context.signal.reason))
   context.listen(bot._client, 'packet', (data, meta) => {
@@ -751,12 +830,89 @@ async function runHudPacketCase (spec, context, server, shared) {
       packetNames.push(meta.name)
       context.emitEvent('hud-packet-observed', { packet: meta.name, action: data.action ?? null })
     }
+    if (meta.name === 'collect') {
+      context.emitEvent('item-collect-wire-packet', data)
+    }
+    if (meta.name === 'entity_destroy' && observedItem && data.entityIds?.includes(observedItem.entityId)) {
+      context.emitEvent('observed-item-destroy-wire-packet', data)
+    }
   })
   context.listen(bot, 'entitySpawn', entity => {
     if (entity.name !== 'item' || observedItem) return
-    observedItem = { entityId: entity.id, name: entity.name, position: entity.position.clone() }
-    shared.itemObserver = { identity: spec.identity, observedAt: new Date().toISOString(), ...observedItem }
+    if (!shouldObserveHandoffItemSpawn(shared, entity, observedItem)) {
+      itemSpawnsIgnoredBeforeToss++
+      context.emitEvent('item-spawn-ignored-before-handoff-toss', {
+        entityId: entity.id,
+        position: positionSnapshot(entity.position),
+        count: itemSpawnsIgnoredBeforeToss
+      })
+      return
+    }
+    pendingItemSpawns.set(entity.id, {
+      entityId: entity.id,
+      name: entity.name,
+      position: entity.position.clone(),
+      spawnedAt: new Date().toISOString()
+    })
+    context.emitEvent('post-toss-item-spawn-candidate', {
+      entityId: entity.id,
+      position: positionSnapshot(entity.position),
+      tossStartedAt: shared.itemTossStarted.at
+    })
+  })
+  context.listen(bot, 'itemDrop', entity => {
+    const pendingItem = pendingItemSpawns.get(entity.id)
+    if (!pendingItem || observedItem) return
+    const itemStack = summarizeDroppedItemStack(bot, entity)
+    context.emitEvent('post-toss-item-stack-observed', {
+      entityId: entity.id,
+      itemStack
+    })
+    if (itemStack?.name !== 'bread') {
+      context.emitEvent('post-toss-non-bread-item-ignored', { entityId: entity.id, itemStack })
+      pendingItemSpawns.delete(entity.id)
+      return
+    }
+    observedItem = pendingItem
+    shared.itemObserver = {
+      identity: spec.identity,
+      observedAt: new Date().toISOString(),
+      tossStartedAt: shared.itemTossStarted.at,
+      ignoredItemSpawnCountBeforeToss: itemSpawnsIgnoredBeforeToss,
+      ...pendingItem,
+      itemStack,
+      collectEvents: [],
+      entityGone: null
+    }
+    pendingItemSpawns.delete(entity.id)
     shared.itemObserved.resolve(shared.itemObserver)
+  })
+  context.listen(bot, 'playerCollect', (collector, collected) => {
+    if (!observedItem || collected?.id !== observedItem.entityId) return
+    const collectEvent = {
+      at: new Date().toISOString(),
+      collectorId: collector?.id ?? null,
+      collectorName: collector?.username ?? null,
+      collectedId: collected.id,
+      collectedName: collected.name
+    }
+    shared.itemObserver?.collectEvents.push(collectEvent)
+    context.emitEvent('observed-item-collect-packet', collectEvent)
+  })
+  context.listen(bot, 'entityGone', entity => {
+    const pendingItem = pendingItemSpawns.get(entity?.id)
+    if (pendingItem && (!observedItem || observedItem.entityId !== entity.id)) {
+      pendingItemSpawns.delete(entity.id)
+      context.emitEvent('post-toss-item-candidate-disappeared-before-identification', {
+        entityId: entity.id,
+        position: positionSnapshot(pendingItem.position)
+      })
+      return
+    }
+    if (!observedItem || entity?.id !== observedItem.entityId) return
+    const event = { at: new Date().toISOString(), entityId: entity.id, name: entity.name }
+    if (shared.itemObserver) shared.itemObserver.entityGone = event
+    context.emitEvent('observed-item-entity-gone', event)
   })
   await waitForSpawn(bot, signal)
   context.emitEvent('spawned', { username: spec.identity })
