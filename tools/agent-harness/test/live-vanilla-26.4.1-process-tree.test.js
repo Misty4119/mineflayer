@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 const {
+  aggregateJavaProcessUsage,
   assessRootIdentity,
   buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
@@ -13,6 +14,35 @@ const {
 function identity (pid, parentPid, createdAt, name = 'java.exe', executablePath = null) {
   return { pid, parentPid, createdAt, name, executablePath }
 }
+
+test('Java process usage aggregates live tracked descendants and rejects reused PIDs', () => {
+  const root = identity(120, 80, '20261230120000.0000000', 'java.exe', 'C:\\Java\\javapath\\java.exe')
+  const runtime = identity(220, 120, '20261230120001.0000000', 'java.exe', 'C:\\Java\\bin\\java.exe')
+  const helper = identity(320, 120, '20261230120002.0000000', 'worker.exe', 'C:\\Java\\bin\\worker.exe')
+  const reusedRoot = { ...root, createdAt: '20261230120100.0000000' }
+  const usage = aggregateJavaProcessUsage([root, runtime, helper], [
+    { ...root, cpuSeconds: 0.05, workingSetBytes: 10_000_000, privateBytes: 2_000_000 },
+    { ...runtime, cpuSeconds: 4.5, workingSetBytes: 700_000_000, privateBytes: 640_000_000 },
+    { ...helper, cpuSeconds: 20, workingSetBytes: 900_000_000, privateBytes: 800_000_000 },
+    { ...reusedRoot, cpuSeconds: 99, workingSetBytes: 1_000_000_000, privateBytes: 1_000_000_000 }
+  ])
+
+  assert.equal(usage.available, true)
+  assert.equal(usage.expectedProcessCount, 2)
+  assert.equal(usage.observedProcessCount, 2)
+  assert.deepEqual(usage.processes.map(process => process.pid), [120, 220])
+  assert.equal(usage.totalCpuSeconds, 4.55)
+  assert.equal(usage.totalWorkingSetBytes, 710_000_000)
+  assert.equal(usage.totalPrivateBytes, 642_000_000)
+
+  const partial = aggregateJavaProcessUsage([root, runtime], [
+    { ...root, cpuSeconds: 0.05, workingSetBytes: 10_000_000, privateBytes: 2_000_000 }
+  ])
+  assert.equal(partial.available, true)
+  assert.equal(partial.expectedProcessCount, 2)
+  assert.equal(partial.observedProcessCount, 1)
+  assert.deepEqual(partial.missingProcesses, [{ pid: runtime.pid, createdAt: runtime.createdAt }])
+})
 
 test('root adoption requires the spawned PID, this runner as parent, and Java identity', () => {
   const row = identity(120, 80, '20261230120000.0000000', 'java.exe', 'F:\\Java\\bin\\java.exe')

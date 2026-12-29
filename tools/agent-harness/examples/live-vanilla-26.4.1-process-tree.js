@@ -20,6 +20,64 @@ function processIdentityMatches (row, identity) {
   return true
 }
 
+function aggregateJavaProcessUsage (expectedIdentities, observedRows) {
+  const javaIdentities = []
+  const identityByKey = new Map()
+  for (const identity of expectedIdentities) {
+    if (!identity || !Number.isSafeInteger(identity.pid) || identity.pid <= 0) continue
+    if (!/^javaw?\.exe$/i.test(String(identity.name || ''))) continue
+    if (typeof identity.createdAt !== 'string' || !/^\d{14}\.\d{7}$/.test(identity.createdAt)) continue
+    const key = processIdentityKey(identity)
+    if (identityByKey.has(key)) continue
+    identityByKey.set(key, identity)
+    javaIdentities.push(identity)
+  }
+
+  const processes = []
+  for (const row of observedRows) {
+    const identity = identityByKey.get(processIdentityKey(row))
+    if (!processIdentityMatches(row, identity)) continue
+    const cpuSeconds = Number(row.cpuSeconds)
+    const workingSetBytes = Number(row.workingSetBytes)
+    const privateBytes = Number(row.privateBytes)
+    if (![cpuSeconds, workingSetBytes, privateBytes].every(value => Number.isFinite(value) && value >= 0)) continue
+    processes.push({
+      pid: identity.pid,
+      parentPid: identity.parentPid,
+      createdAt: identity.createdAt,
+      processName: row.name,
+      executablePath: row.executablePath || null,
+      cpuSeconds,
+      workingSetBytes,
+      privateBytes
+    })
+  }
+
+  const observedKeys = new Set(processes.map(process => `${process.pid}:${process.createdAt}`))
+  const missingProcesses = javaIdentities
+    .filter(identity => !observedKeys.has(processIdentityKey(identity)))
+    .map(identity => ({ pid: identity.pid, createdAt: identity.createdAt }))
+
+  return {
+    available: processes.length > 0,
+    reason: processes.length > 0 ? null : javaIdentities.length === 0 ? 'No tracked Java process identities were available' : 'No live process matched a tracked Java identity',
+    expectedProcessCount: javaIdentities.length,
+    expectedProcesses: javaIdentities.map(identity => ({
+      pid: identity.pid,
+      parentPid: identity.parentPid,
+      createdAt: identity.createdAt,
+      name: identity.name,
+      executablePath: identity.executablePath || null
+    })),
+    observedProcessCount: processes.length,
+    missingProcesses,
+    processes,
+    totalCpuSeconds: processes.reduce((total, process) => total + process.cpuSeconds, 0),
+    totalWorkingSetBytes: processes.reduce((total, process) => total + process.workingSetBytes, 0),
+    totalPrivateBytes: processes.reduce((total, process) => total + process.privateBytes, 0)
+  }
+}
+
 function normalizeProcessSnapshot (rows) {
   const processes = []
   for (const row of rows) {
@@ -116,6 +174,7 @@ function buildUnconfirmedServerCleanup ({ pid, error, cleanupResult, cleanupActi
 }
 
 module.exports = {
+  aggregateJavaProcessUsage,
   assessRootIdentity,
   buildUnconfirmedServerCleanup,
   findUntrackedDescendants,

@@ -2,7 +2,39 @@
 
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { collectServerDiagnostics, queryServerDiagnostic } = require('../examples/live-vanilla-26.4.1')
+const { collectServerDiagnostics, queryServerDiagnostic, parseEnduranceDurationMs, readWindowsProcessTreeUsage } = require('../examples/live-vanilla-26.4.1')
+
+test('endurance duration accepts bounded minute options without starting a server', () => {
+  assert.equal(parseEnduranceDurationMs([]), 0)
+  assert.equal(parseEnduranceDurationMs(['--endurance-minutes', '1']), 60000)
+  assert.equal(parseEnduranceDurationMs(['--endurance-minutes=60']), 3600000)
+  assert.throws(() => parseEnduranceDurationMs(['--endurance-minutes', '0']), /whole number of minutes/)
+  assert.throws(() => parseEnduranceDurationMs(['--endurance-minutes', '181']), /whole number of minutes/)
+  assert.throws(() => parseEnduranceDurationMs(['--endurance-minutes', '1.5']), /whole number of minutes/)
+  assert.throws(() => parseEnduranceDurationMs(['--unknown']), /Usage:/)
+})
+
+test('Windows Java tree query preserves every tracked PID in the bounded process query', { skip: process.platform !== 'win32' }, async () => {
+  const createdAt = '20261230120000.0000000'
+  const root = { pid: 2147483000, parentPid: 123, createdAt, name: 'java.exe', executablePath: 'C:\\Java\\java.exe' }
+  const child = { pid: 2147483001, parentPid: root.pid, createdAt: '20261230120001.0000000', name: 'java.exe', executablePath: 'C:\\Java\\java.exe' }
+  const result = await readWindowsProcessTreeUsage({
+    processTree: { rootIdentity: root, descendants: new Map([[`${child.pid}:${child.createdAt}`, child]]) }
+  }, new AbortController().signal)
+
+  assert.equal(result.available, false)
+  assert.deepEqual(result.queryDiagnostics.map(row => row.targetProcessId), [root.pid, child.pid])
+  assert.deepEqual(result.queryDiagnostics.map(row => row.status), ['cim-not-found', 'cim-not-found'])
+})
+
+test('Windows Java tree query confirms the PowerShell child exits after a timeout', { skip: process.platform !== 'win32' }, async () => {
+  const root = { pid: 2147483000, parentPid: 123, createdAt: '20261230120000.0000000', name: 'java.exe', executablePath: 'C:\\Java\\java.exe' }
+  const result = await readWindowsProcessTreeUsage({ processTree: { rootIdentity: root, descendants: new Map() } }, new AbortController().signal, 1)
+
+  assert.equal(result.available, false)
+  assert.equal(result.queryProcessExitConfirmed, true)
+  assert.match(result.reason, /timed out/)
+})
 
 test('diagnostic query captures the corresponding bounded server response', async () => {
   const server = {

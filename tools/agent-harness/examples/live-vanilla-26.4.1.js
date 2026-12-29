@@ -11,6 +11,7 @@ const path = require('node:path')
 const mineflayer = require('../../../')
 const { AgentHarnessManager } = require('../manager')
 const {
+  aggregateJavaProcessUsage,
   assessRootIdentity,
   buildUnconfirmedServerCleanup,
   findUntrackedDescendants,
@@ -38,6 +39,9 @@ const RUNTIME_ROOT = path.join(TASK_ROOT, 'agent-harness-runtime', 'live-vanilla
 const RUNS_ROOT = path.join(RUNTIME_ROOT, 'runs')
 const WORLDS_ROOT = path.join(RUNTIME_ROOT, 'worlds')
 const CASE_TIMEOUT_MS = 120000
+const ENDURANCE_SAMPLE_INTERVAL_MS = 60000
+const ENDURANCE_RECONNECT_INTERVAL_MS = 10 * 60 * 1000
+const MAX_ENDURANCE_MINUTES = 180
 const SERVER_START_TIMEOUT_MS = 120000
 const SERVER_STOP_TIMEOUT_MS = 10000
 const PROCESS_TREE_POLL_MS = 1000
@@ -405,7 +409,23 @@ function makeBarrier (ids) {
   }
 }
 
-function makeSharedState () {
+function parseEnduranceDurationMs (argv) {
+  if (argv.length === 0) return 0
+  let minutes
+  if (argv.length === 2 && argv[0] === '--endurance-minutes') {
+    minutes = Number(argv[1])
+  } else if (argv.length === 1 && argv[0].startsWith('--endurance-minutes=')) {
+    minutes = Number(argv[0].slice('--endurance-minutes='.length))
+  } else {
+    throw new Error('Usage: node live-vanilla-26.4.1.js [--endurance-minutes 1..180]')
+  }
+  if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > MAX_ENDURANCE_MINUTES) {
+    throw new Error(`Endurance duration must be a whole number of minutes between 1 and ${MAX_ENDURANCE_MINUTES}`)
+  }
+  return minutes * 60 * 1000
+}
+
+function makeSharedState (enduranceDurationMs = 0) {
   const caseIds = CASES.map(spec => spec.id)
   return {
     abortController: new AbortController(),
@@ -413,10 +433,22 @@ function makeSharedState () {
     handoffReady: makeBarrier(caseIds),
     handoffFinished: makeBarrier(caseIds),
     beforeReconnect: makeBarrier(caseIds),
+    enduranceReady: makeBarrier(caseIds),
     reconnectStarted: deferred(),
     reconnectFinished: deferred(),
     itemObserved: deferred(),
     itemTossStarted: null,
+    endurance: {
+      durationMs: enduranceDurationMs,
+      sampleIntervalMs: ENDURANCE_SAMPLE_INTERVAL_MS,
+      reconnectIntervalMs: ENDURANCE_RECONNECT_INTERVAL_MS,
+      startedAt: null,
+      startedAtMs: null,
+      endedAt: null,
+      elapsedMs: 0,
+      reconnects: [],
+      caseResults: {}
+    },
     bots: new Map(),
     scenePromise: null,
     reconnect: null,
@@ -523,6 +555,197 @@ async function configureScene (server, shared) {
     label: 'filled stone floor update visible to all three clients'
   })
   shared.sceneReadyAt = new Date().toISOString()
+}
+
+async function reconnectEnduranceBot (spec, context, server, shared, oldBot) {
+  const signal = shared.abortController.signal
+  const startedAt = new Date().toISOString()
+  const siblingsBefore = ['B-inventory-craft', 'C-hud-packets']
+    .map(id => ({ id, connected: isConnected(shared.bots.get(id)) }))
+  await closeBot(oldBot)
+  shared.bots.delete(spec.id)
+  await delay(500, signal)
+  const bot = createBot(spec, server.port, context, shared)
+  await waitForSpawn(bot, signal)
+  const safePosition = { x: 0.5, y: 65, z: 0.5 }
+  server.sendCommand(`tp ${spec.identity} ${safePosition.x} ${safePosition.y} ${safePosition.z}`)
+  await waitForCondition(() => bot.entity?.position?.distanceTo(safePosition) < 0.5, {
+    signal,
+    timeoutMs: 10000,
+    label: `${spec.identity} endurance reconnect position`
+  })
+  await waitForCondition(() => bot.blockAt(bot.entity.position.offset(0, -1, 0))?.name === 'stone', {
+    signal,
+    timeoutMs: 10000,
+    label: `${spec.identity} endurance reconnect floor update`
+  })
+  const siblingsAfter = ['B-inventory-craft', 'C-hud-packets']
+    .map(id => ({ id, connected: isConnected(shared.bots.get(id)) }))
+  assert.ok(siblingsBefore.every(result => result.connected), 'all sibling clients must be connected before endurance reconnect')
+  assert.ok(siblingsAfter.every(result => result.connected), 'all sibling clients must remain connected through endurance reconnect')
+  return {
+    bot,
+    report: {
+      identity: spec.identity,
+      startedAt,
+      endedAt: new Date().toISOString(),
+      previousEntityId: oldBot.entity?.id ?? null,
+      newEntityId: bot.entity?.id ?? null,
+      position: positionSnapshot(bot.entity.position),
+      siblingsBefore,
+      siblingsAfter
+    }
+  }
+}
+
+async function runEndurancePhase (spec, context, server, shared, startingBot) {
+  const durationMs = shared.endurance.durationMs
+  if (durationMs <= 0) return { bot: startingBot, report: null }
+  const signal = shared.abortController.signal
+  let bot = startingBot
+
+  if (spec.id === 'A-movement-world') {
+    const safePosition = { x: 0.5, y: 65, z: 0.5 }
+    server.sendCommand(`tp ${spec.identity} ${safePosition.x} ${safePosition.y} ${safePosition.z}`)
+    await waitForCondition(() => bot.entity?.position?.distanceTo(safePosition) < 0.5, {
+      signal,
+      timeoutMs: 10000,
+      label: 'movement client endurance start position'
+    })
+    await waitForCondition(() => bot.blockAt(bot.entity.position.offset(0, -1, 0))?.name === 'stone', {
+      signal,
+      timeoutMs: 10000,
+      label: 'movement client endurance floor update'
+    })
+  }
+
+  await raceAbort(shared.enduranceReady.arrive(spec.id), signal)
+  if (shared.endurance.startedAtMs == null) {
+    shared.endurance.startedAt = new Date().toISOString()
+    shared.endurance.startedAtMs = Date.now()
+  }
+  const startedAtMs = shared.endurance.startedAtMs
+  const deadlineMs = startedAtMs + durationMs
+  let nextSampleAtMs = startedAtMs
+  let nextReconnectAtMs = spec.id === 'A-movement-world'
+    ? startedAtMs + shared.endurance.reconnectIntervalMs
+    : Number.POSITIVE_INFINITY
+  let previousCpuUsage = process.cpuUsage()
+  let sampleCount = 0
+  let peakNodeRssBytes = 0
+  let peakNodeHeapUsedBytes = 0
+  let minimumHostFreeMemoryBytes = Number.POSITIVE_INFINITY
+  let previousJavaCpuSeconds = null
+  let peakJavaWorkingSetBytes = 0
+  let peakJavaPrivateBytes = 0
+  let javaUsageSamples = 0
+  let javaFullyObservedSamples = 0
+  const caseStartedAt = new Date().toISOString()
+  const takeSample = async () => {
+    if (!isConnected(bot)) throw new Error(`${spec.identity} disconnected during endurance sampling`)
+    const position = bot.entity?.position
+    if (!position || ![position.x, position.y, position.z].every(Number.isFinite)) {
+      throw new Error(`${spec.identity} lost a valid entity position during endurance sampling`)
+    }
+    const loadedColumn = Boolean(bot.world.getColumnAt(position))
+    if (!loadedColumn) throw new Error(`${spec.identity} has no loaded world column beneath its entity during endurance sampling`)
+    if (spec.id === 'B-inventory-craft') {
+      if (inventoryCount(bot, 'bread') < 1 || inventoryCount(bot, 'crafting_table') < 1) {
+        throw new Error('Inventory/crafting state changed during endurance sampling')
+      }
+    }
+    if (spec.id === 'C-hud-packets') {
+      const scoreboard = bot.scoreboards.harness
+      if (!scoreboard?.items.some(item => item.name === 'HarnessHud' && item.value === 26)) {
+        throw new Error('Scoreboard state changed during endurance sampling')
+      }
+    }
+
+    const memoryUsage = process.memoryUsage()
+    const cpuUsage = process.cpuUsage(previousCpuUsage)
+    previousCpuUsage = process.cpuUsage()
+    const freeMemoryBytes = os.freemem()
+    let javaProcessUsage = null
+    if (spec.id === 'A-movement-world') {
+      javaProcessUsage = await readWindowsProcessTreeUsage(server, signal)
+      if (javaProcessUsage.available) {
+        javaUsageSamples++
+        if (javaProcessUsage.observedProcessCount === javaProcessUsage.expectedProcessCount) javaFullyObservedSamples++
+        peakJavaWorkingSetBytes = Math.max(peakJavaWorkingSetBytes, javaProcessUsage.totalWorkingSetBytes)
+        peakJavaPrivateBytes = Math.max(peakJavaPrivateBytes, javaProcessUsage.totalPrivateBytes)
+        if (previousJavaCpuSeconds != null) {
+          javaProcessUsage.totalCpuSecondsSincePreviousSample = Math.max(0, javaProcessUsage.totalCpuSeconds - previousJavaCpuSeconds)
+        }
+        previousJavaCpuSeconds = javaProcessUsage.totalCpuSeconds
+      }
+    }
+    const sample = {
+      at: new Date().toISOString(),
+      elapsedMs: Date.now() - startedAtMs,
+      connected: true,
+      position: positionSnapshot(position),
+      loadedColumn,
+      floorBlock: bot.blockAt(position.offset(0, -1, 0))?.name ?? null,
+      entityCount: Object.keys(bot.entities).length,
+      playerCount: Object.keys(bot.players).length,
+      nodeMemory: memoryUsage,
+      nodeCpuSincePreviousSample: cpuUsage,
+      hostMemory: { totalBytes: os.totalmem(), freeBytes: freeMemoryBytes },
+      javaProcessUsage
+    }
+    context.emitEvent('endurance-sample', sample)
+    sampleCount++
+    peakNodeRssBytes = Math.max(peakNodeRssBytes, memoryUsage.rss)
+    peakNodeHeapUsedBytes = Math.max(peakNodeHeapUsedBytes, memoryUsage.heapUsed)
+    minimumHostFreeMemoryBytes = Math.min(minimumHostFreeMemoryBytes, freeMemoryBytes)
+  }
+
+  while (Date.now() < deadlineMs) {
+    const now = Date.now()
+    if (spec.id === 'A-movement-world' && now >= nextReconnectAtMs && now < deadlineMs) {
+      const reconnect = await reconnectEnduranceBot(spec, context, server, shared, bot)
+      bot = reconnect.bot
+      shared.endurance.reconnects.push(reconnect.report)
+      context.emitEvent('endurance-reconnect-completed', reconnect.report)
+      nextReconnectAtMs += shared.endurance.reconnectIntervalMs
+      continue
+    }
+
+    if (now >= nextSampleAtMs) {
+      await takeSample()
+      nextSampleAtMs = startedAtMs + sampleCount * shared.endurance.sampleIntervalMs
+      if (nextSampleAtMs <= Date.now()) nextSampleAtMs = Date.now() + shared.endurance.sampleIntervalMs
+      continue
+    }
+
+    const nextWakeAtMs = Math.min(deadlineMs, nextSampleAtMs, nextReconnectAtMs)
+    await delay(Math.max(1, nextWakeAtMs - Date.now()), signal)
+  }
+
+  await takeSample()
+
+  const report = {
+    requestedDurationMs: durationMs,
+    startedAt: caseStartedAt,
+    endedAt: new Date().toISOString(),
+    elapsedMs: Date.now() - startedAtMs,
+    sampleIntervalMs: shared.endurance.sampleIntervalMs,
+    sampleCount,
+    expectedSampleCount: Math.floor(durationMs / shared.endurance.sampleIntervalMs) + 1,
+    samplingComplete: sampleCount === Math.floor(durationMs / shared.endurance.sampleIntervalMs) + 1,
+    peakNodeRssBytes,
+    peakNodeHeapUsedBytes,
+    minimumHostFreeMemoryBytes: Number.isFinite(minimumHostFreeMemoryBytes) ? minimumHostFreeMemoryBytes : null,
+    javaUsageSamples,
+    javaFullyObservedSamples,
+    javaTelemetryCoverage: spec.id === 'A-movement-world' && sampleCount > 0 ? javaFullyObservedSamples / sampleCount : null,
+    javaTelemetryComplete: spec.id === 'A-movement-world' ? javaFullyObservedSamples === sampleCount : null,
+    peakJavaWorkingSetBytes,
+    peakJavaPrivateBytes
+  }
+  shared.endurance.caseResults[spec.id] = report
+  context.emitEvent('endurance-case-completed', report)
+  return { bot, report }
 }
 
 async function runMovementAndWorldCase (spec, context, server, shared) {
@@ -632,11 +855,14 @@ async function runMovementAndWorldCase (spec, context, server, shared) {
   shared.reconnect.reconnectedAt = new Date().toISOString()
   shared.reconnectFinished.resolve(shared.reconnect.reconnectedAt)
   context.emitEvent('client-reconnected', { identity: spec.identity, at: shared.reconnect.reconnectedAt })
+  const endurance = await runEndurancePhase(spec, context, server, shared, bot)
+  bot = endurance.bot
   return {
     scene: { chunkLoaded: Boolean(chunk), chunkColumnLoadEvents: chunksLoaded, floorBlock: floorBlock.name },
     movement: { startPosition, movedPosition, distance: movementDistance },
     itemHandoff: { attempted: true, item: 'bread', recipient: 'HarnessCrafter' },
-    reconnect: shared.reconnect
+    reconnect: shared.reconnect,
+    endurance: endurance.report
   }
 }
 
@@ -682,6 +908,8 @@ async function runInventoryCraftCase (spec, context, server, shared) {
     },
     approach: null,
     jump: null,
+    approachAttempts: [],
+    jumpAttempts: [],
     collectEvents: [],
     inventoryAfter: null,
     error: null
@@ -708,37 +936,73 @@ async function runInventoryCraftCase (spec, context, server, shared) {
       targetPosition: handoffDiagnostics.item.initialObservedPosition,
       receiverStartPosition: handoffDiagnostics.receiver.startPosition
     })
-    handoffDiagnostics.approach = await approachObservedItem(bot, shared, itemObserver, signal, { approachRadius: 0.2 })
-    handoffDiagnostics.receiver.positionAfterApproach = positionSnapshot(bot.entity?.position)
-    handoffDiagnostics.status = 'waiting-for-inventory-pickup'
-    context.emitEvent('same-scene-item-receiver-approach-completed', {
-      targetEntityId: itemObserver.entityId,
-      startPosition: handoffDiagnostics.approach.startPosition,
-      finalPosition: handoffDiagnostics.approach.finalPosition,
-      targetPosition: handoffDiagnostics.approach.finalTargetPosition,
-      horizontalDistanceAtStart: handoffDiagnostics.approach.horizontalDistanceAtStart,
-      horizontalDistanceAtEnd: handoffDiagnostics.approach.horizontalDistanceAtEnd,
-      samples: handoffDiagnostics.approach.samples
-    })
-    handoffDiagnostics.jump = await pulsePickupJump(bot, signal)
-    context.emitEvent('same-scene-item-receiver-jump-attempted', handoffDiagnostics.jump)
-    let pickupSignal
-    try {
-      pickupSignal = await waitForCondition(() => {
-        if (confirmsObservedItemPickup(
-          handoffDiagnostics.receiver.inventoryBefore,
-          inventoryCount(bot, 'bread'),
-          itemObserver.entityId,
-          handoffDiagnostics.collectEvents
-        )) return 'pickup-confirmed'
-        if (shared.itemObserver?.entityGone) return 'item-entity-gone'
-        return null
-      }, {
-        signal,
-        timeoutMs: 20000,
-        label: 'bread pickup or removal of the observed dropped-item entity'
+    const pickupDeadlineMs = Date.now() + 20000
+    const observePickupState = () => {
+      if (confirmsObservedItemPickup(
+        handoffDiagnostics.receiver.inventoryBefore,
+        inventoryCount(bot, 'bread'),
+        itemObserver.entityId,
+        handoffDiagnostics.collectEvents
+      )) return 'pickup-confirmed'
+      if (shared.itemObserver?.entityGone) return 'item-entity-gone'
+      return null
+    }
+    let pickupSignal = null
+    while (!pickupSignal && Date.now() < pickupDeadlineMs) {
+      pickupSignal = observePickupState()
+      if (pickupSignal) break
+      const receiverPosition = bot.entity?.position
+      const targetPosition = currentObservedItemPosition(shared, itemObserver)
+      if (!receiverPosition || !targetPosition) throw new Error('Receiver or observer lost position during bread pickup')
+      const horizontalDistance = Math.hypot(targetPosition.x - receiverPosition.x, targetPosition.z - receiverPosition.z)
+      if (horizontalDistance > 0.45) {
+        try {
+          const attempt = await approachObservedItem(bot, shared, itemObserver, signal, {
+            timeoutMs: Math.min(2500, pickupDeadlineMs - Date.now()),
+            approachRadius: 0.45
+          })
+          handoffDiagnostics.approach = attempt
+          handoffDiagnostics.approachAttempts.push(attempt)
+          handoffDiagnostics.receiver.positionAfterApproach = positionSnapshot(bot.entity?.position)
+          context.emitEvent(handoffDiagnostics.approachAttempts.length === 1
+            ? 'same-scene-item-receiver-approach-completed'
+            : 'same-scene-item-receiver-approach-retried', {
+            attempt: handoffDiagnostics.approachAttempts.length,
+            targetEntityId: itemObserver.entityId,
+            startPosition: attempt.startPosition,
+            finalPosition: attempt.finalPosition,
+            targetPosition: attempt.finalTargetPosition,
+            horizontalDistanceAtStart: attempt.horizontalDistanceAtStart,
+            horizontalDistanceAtEnd: attempt.horizontalDistanceAtEnd,
+            samples: attempt.samples
+          })
+        } catch (error) {
+          if (signal.aborted || !error.approachDiagnostics) throw error
+          handoffDiagnostics.approach = error.approachDiagnostics
+          handoffDiagnostics.approachAttempts.push(error.approachDiagnostics)
+          handoffDiagnostics.lastApproachError = error.message
+          context.emitEvent('same-scene-item-receiver-approach-retried', {
+            attempt: handoffDiagnostics.approachAttempts.length,
+            targetEntityId: itemObserver.entityId,
+            error: error.message,
+            diagnostics: error.approachDiagnostics
+          })
+        }
+      }
+      pickupSignal = observePickupState()
+      if (pickupSignal) break
+      const jump = await pulsePickupJump(bot, signal, { durationMs: 100, settleMs: 150 })
+      handoffDiagnostics.jump = jump
+      handoffDiagnostics.jumpAttempts.push(jump)
+      handoffDiagnostics.status = 'waiting-for-inventory-pickup'
+      context.emitEvent('same-scene-item-receiver-jump-attempted', {
+        attempt: handoffDiagnostics.jumpAttempts.length,
+        ...jump
       })
-    } catch (error) {
+      await delay(150, signal)
+    }
+    if (!pickupSignal) {
+      const error = new Error('Timed out waiting for bread pickup or removal of the observed dropped-item entity after 20000 ms')
       error.code = 'HANDOFF_PICKUP_TIMEOUT'
       throw error
     }
@@ -809,11 +1073,13 @@ async function runInventoryCraftCase (spec, context, server, shared) {
     connectionSamples,
     reconnectEndedAt
   })
+  const endurance = await runEndurancePhase(spec, context, server, shared, bot)
   return {
     inventory: { crafted: 'crafting_table', count: after, input: 'oak_planks', inputCount: 4 },
     itemHandoff: { received: 'bread', count: breadCount, from: 'HarnessMover' },
     itemHandoffDiagnostics: handoffDiagnostics,
-    siblingReconnect: { connectedAtReconnectStart, connectedDuringReconnect, connectedAfterReconnect, connectionSamples, reconnectEndedAt }
+    siblingReconnect: { connectedAtReconnectStart, connectedDuringReconnect, connectedAfterReconnect, connectionSamples, reconnectEndedAt },
+    endurance: endurance.report
   }
 }
 
@@ -956,6 +1222,7 @@ async function runHudPacketCase (spec, context, server, shared) {
     connectionSamples,
     reconnectEndedAt
   })
+  const endurance = await runEndurancePhase(spec, context, server, shared, bot)
   return {
     hudObservation: {
       kind: 'headless-packet-observation',
@@ -965,7 +1232,8 @@ async function runHudPacketCase (spec, context, server, shared) {
       bossbarPacketObserved: packetNames.includes('boss_bar')
     },
     sameSceneItemObservation: itemObserver,
-    siblingReconnect: { connectedAtReconnectStart, connectedDuringReconnect, connectedAfterReconnect, connectionSamples, reconnectEndedAt }
+    siblingReconnect: { connectedAtReconnectStart, connectedDuringReconnect, connectedAfterReconnect, connectionSamples, reconnectEndedAt },
+    endurance: endurance.report
   }
 }
 
@@ -1063,13 +1331,14 @@ function isChildRunning (child) {
   return child.exitCode == null && child.signalCode == null
 }
 
-function runBoundedProcess (file, args, timeoutMs, maxOutputBytes = 8 * 1024 * 1024) {
+function runBoundedProcess (file, args, timeoutMs, maxOutputBytes = 8 * 1024 * 1024, signal = null) {
   return new Promise(resolve => {
     let child
     let stdout = ''
     let stderr = ''
     let timedOut = false
     let outputExceeded = false
+    let aborted = false
     let settled = false
     let terminationRequested = false
     let spawnError = null
@@ -1079,11 +1348,13 @@ function runBoundedProcess (file, args, timeoutMs, maxOutputBytes = 8 * 1024 * 1
       settled = true
       clearTimeout(timers.deadline)
       clearTimeout(timers.closeConfirmation)
+      signal?.removeEventListener('abort', onAbort)
       resolve({
         stdout,
         stderr,
         timedOut,
         outputExceeded,
+        aborted,
         pid: child?.pid ?? null,
         spawnError,
         ...result
@@ -1096,6 +1367,15 @@ function runBoundedProcess (file, args, timeoutMs, maxOutputBytes = 8 * 1024 * 1
         child.kill('SIGKILL')
       } catch {}
       timers.closeConfirmation = setTimeout(() => finish({ exitCode: null, signalCode: null, closeConfirmed: false }), 3000)
+    }
+    const onAbort = () => {
+      aborted = true
+      requestTermination()
+    }
+    if (signal?.aborted) {
+      aborted = true
+      finish({ exitCode: null, signalCode: null, closeConfirmed: true })
+      return
     }
     try {
       child = spawn(file, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -1120,6 +1400,8 @@ function runBoundedProcess (file, args, timeoutMs, maxOutputBytes = 8 * 1024 * 1
       if (child.pid == null) finish({ exitCode: null, signalCode: null, closeConfirmed: true })
     })
     child.once('close', (exitCode, signalCode) => finish({ exitCode, signalCode, closeConfirmed: true }))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
     timers.deadline = setTimeout(() => {
       timedOut = true
       requestTermination()
@@ -1779,6 +2061,82 @@ function processSnapshot () {
   }
 }
 
+async function readWindowsProcessTreeUsage (server, signal, timeoutMs = 5000) {
+  const tree = server?.processTree
+  const expectedIdentities = [tree?.rootIdentity, ...(tree?.descendants?.values() || [])]
+    .filter(identity => identity && /^javaw?\.exe$/i.test(String(identity.name || '')))
+  const expectedPids = expectedIdentities.map(identity => identity.pid)
+  const unavailable = reason => ({ available: false, expectedPids, reason })
+  if (process.platform !== 'win32') return Promise.resolve(unavailable('Windows process metrics are unavailable on this platform'))
+  if (expectedIdentities.length === 0) return Promise.resolve(unavailable('No tracked Java process identities are available'))
+  if (expectedIdentities.some(identity => !Number.isSafeInteger(identity.pid) || identity.pid <= 0 || !/^\d{14}\.\d{7}$/.test(identity.createdAt))) {
+    return Promise.resolve(unavailable('A tracked Java process identity is invalid'))
+  }
+  if (signal?.aborted) return Promise.reject(abortError(signal))
+
+  const expectedProcessEntries = expectedIdentities.map(identity => `'${identity.pid}:${identity.createdAt}'`).join(', ')
+  const command = [
+    `$expected = @(${expectedProcessEntries})`,
+    '$rows = @()',
+    '$diagnostics = @()',
+    '  foreach ($entry in $expected) {',
+    '    $parts = $entry.Split(":")',
+    '    $targetPid = [int]$parts[0]',
+    '    $expectedCreatedAt = [string]$parts[1]',
+    '    $current = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $targetPid" -Property ProcessId, ParentProcessId, CreationDate, Name, ExecutablePath -ErrorAction SilentlyContinue',
+    '    if (-not $current -or -not $current.CreationDate) { $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "cim-not-found" }; continue }',
+    "    $createdAt = $current.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.fffffff')",
+    '    if ($createdAt -ne $expectedCreatedAt) { $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "creation-time-mismatch"; expectedCreatedAt = $expectedCreatedAt; observedCreatedAt = $createdAt }; continue }',
+    '    if ($current.Name -notmatch "^(?i:java|javaw)\\.exe$") { $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "not-java-executable"; observedName = [string]$current.Name }; continue }',
+    '    try { $usage = Get-Process -Id $targetPid -ErrorAction Stop } catch { $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "get-process-failed"; message = $_.Exception.Message }; continue }',
+    '    if ($usage.ProcessName -notmatch "^(?i:java|javaw)$") { $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "not-java-process"; observedName = [string]$usage.ProcessName }; continue }',
+    '    $cpuSeconds = [double]$usage.CPU',
+    '    $workingSetBytes = [long]$usage.WorkingSet64',
+    '    $privateBytes = [long]$usage.PrivateMemorySize64',
+    '    $verified = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $targetPid" -Property ProcessId, ParentProcessId, CreationDate, Name, ExecutablePath -ErrorAction SilentlyContinue',
+    '    if (-not $verified -or -not $verified.CreationDate) { $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "process-exited-after-metrics-read" }; continue }',
+    "    $verifiedCreatedAt = $verified.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.fffffff')",
+    '    if ($verifiedCreatedAt -ne $expectedCreatedAt -or $verified.Name -ne $current.Name -or $verified.ExecutablePath -ne $current.ExecutablePath) { $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "identity-changed-after-metrics-read"; expectedCreatedAt = $expectedCreatedAt; observedCreatedAt = $verifiedCreatedAt }; continue }',
+    '    $rows += [pscustomobject]@{ pid = [int]$current.ProcessId; parentPid = [int]$current.ParentProcessId; createdAt = $createdAt; name = [string]$current.Name; executablePath = [string]$current.ExecutablePath; cpuSeconds = $cpuSeconds; workingSetBytes = $workingSetBytes; privateBytes = $privateBytes }',
+    '    $diagnostics += [pscustomobject]@{ targetProcessId = $targetPid; status = "sampled"; observedName = [string]$current.Name }',
+    '  }',
+    '[pscustomobject]@{ rows = @($rows); diagnostics = @($diagnostics) } | ConvertTo-Json -Compress -Depth 4'
+  ].join('\n')
+  const result = await runBoundedProcess(
+    'powershell.exe',
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
+    timeoutMs,
+    8192,
+    signal
+  )
+  if (!result.closeConfirmed) throw new Error(`Could not confirm exit of Windows process metrics query child ${result.pid ?? 'unknown'}`)
+  if (result.aborted) throw abortError(signal)
+  if (result.spawnError) return unavailable(`Windows process metrics query failed to start: ${result.spawnError}`)
+  if (result.timedOut) return { ...unavailable('Windows process metrics query timed out'), queryProcessExitConfirmed: true }
+  if (result.outputExceeded) return { ...unavailable('Windows process metrics output exceeded 8 KiB'), queryProcessExitConfirmed: true }
+  if (result.exitCode !== 0) return { ...unavailable(`Windows process metrics query exited with ${result.exitCode}: ${result.stderr.trim().slice(0, 1000)}`), queryProcessExitConfirmed: true }
+
+  let value
+  try {
+    value = JSON.parse(result.stdout.trim())
+  } catch (error) {
+    return { ...unavailable(`Windows process metrics output was invalid JSON: ${error.message}`), queryProcessExitConfirmed: true }
+  }
+  if (!value || typeof value !== 'object' || !Array.isArray(value.rows) || !Array.isArray(value.diagnostics)) {
+    return { ...unavailable('Windows process metrics output had an invalid shape'), queryProcessExitConfirmed: true }
+  }
+  const rows = value.rows.map(row => ({
+    ...row,
+    pid: row.pid ?? row.processId,
+    parentPid: row.parentPid ?? row.parentProcessId
+  }))
+  return {
+    ...aggregateJavaProcessUsage(expectedIdentities, rows),
+    queryDiagnostics: value.diagnostics,
+    queryProcessExitConfirmed: true
+  }
+}
+
 function overlapSummary (results) {
   const complete = results.filter(result => result.startedAt && result.endedAt)
   if (complete.length < 2) return { recorded: false, overlap: false, overlapMs: 0, caseIds: [] }
@@ -1797,8 +2155,9 @@ async function writeRunReport (report) {
   await writeNewFile(OUTPUT_DIRECTORY, 'live-run.json', `${JSON.stringify(report, null, 2)}\n`)
 }
 
-async function main () {
-  const shared = makeSharedState()
+async function main (argv = process.argv.slice(2)) {
+  const enduranceDurationMs = parseEnduranceDurationMs(argv)
+  const shared = makeSharedState(enduranceDurationMs)
   const runStartedAt = new Date().toISOString()
   const nodeMetricsStarted = processSnapshot()
   let serverWorldDirectory = null
@@ -1859,15 +2218,19 @@ async function main () {
     process.stdout.write(`Vanilla 26.4.1 ready on 127.0.0.1:${port}; world is disposable.\n`)
 
     manager = new AgentHarnessManager({
-      cases: CASES,
+      cases: CASES.map(spec => ({ ...spec, timeoutMs: CASE_TIMEOUT_MS + enduranceDurationMs + 120000 })),
       outputDir: OUTPUT_DIRECTORY,
-      timeoutMs: CASE_TIMEOUT_MS,
+      timeoutMs: CASE_TIMEOUT_MS + enduranceDurationMs + 120000,
       limits: { headless: 3, rendered: 1 },
       runner: (spec, context) => runCase(spec, context, server, shared)
     })
     await verifyCurrentRunDirectories()
     manager.startAll()
     results = await manager.waitForIdle()
+    if (shared.endurance.startedAtMs != null) {
+      shared.endurance.endedAt = new Date().toISOString()
+      shared.endurance.elapsedMs = Date.now() - shared.endurance.startedAtMs
+    }
     await verifyEvidenceDirectories()
   } catch (error) {
     runError = { name: error.name || 'Error', message: error.message }
@@ -1968,6 +2331,7 @@ async function main () {
       outputDir: result.outputDir
     })),
     concurrentCaseOverlap: overlap,
+    endurance: shared.endurance,
     reconnect: shared.reconnect,
     itemObserver: shared.itemObserver,
     itemHandoff: shared.itemHandoffDiagnostics,
@@ -2033,4 +2397,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { collectServerDiagnostics, main, queryServerDiagnostic }
+module.exports = { collectServerDiagnostics, main, queryServerDiagnostic, parseEnduranceDurationMs, readWindowsProcessTreeUsage }
