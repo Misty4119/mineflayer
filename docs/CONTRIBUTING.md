@@ -49,6 +49,16 @@ npm run mocha_test -- -g "mineflayer_external 1.20.4v.*exampleBee"
 npm run mocha_test -- -g "mineflayer_external 1.20.4v"
 ```
 
+### TypeScript declarations
+
+Run the package declaration check and the independent consumer fixture with:
+
+```bash
+npm run typecheck
+```
+
+Both TypeScript projects check dependency declarations. Keep `skipLibCheck` disabled and update the consumer fixture when the public API or its cross-package types change.
+
 The external tests require a compatible local Vanilla server. The repository's Java 26.3 evidence covers an offline server; it does not establish Microsoft online authentication or compatibility with Paper, Spigot, proxies, or other third-party servers. See [the 26.3 research notes](minecraft-26.3-research.md) for the validated scope.
 
 
