@@ -176,6 +176,10 @@ function inject (bot, wrap) {
 
   // always leaves you in creative mode
   async function resetState () {
+    // The previous test may have left a movement key held or a non-zero
+    // velocity from a flight/teleport. Keep those from moving the player
+    // while the next test builds around the reset position.
+    bot.clearControlStates()
     await becomeCreative()
     bot.creative.startFlying()
     // Tests build in the columns around the origin: the bot must be on the
@@ -195,6 +199,9 @@ function inject (bot, wrap) {
     if (bot.inventory.slots.some((slot) => slot != null) || bot.inventory.selectedItem) {
       await clearInventory()
     }
+    bot.clearControlStates()
+    bot.entity.velocity.set(0, 0, 0)
+    bot.creative.stopFlying()
   }
 
   async function becomeCreative () {
