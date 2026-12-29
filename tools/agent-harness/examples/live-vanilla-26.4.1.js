@@ -342,6 +342,31 @@ async function waitForCondition (predicate, { signal, timeoutMs = 15000, label =
   throw new Error(`Timed out waiting for ${label} after ${timeoutMs} ms`)
 }
 
+async function queryServerDiagnostic (server, command, signal) {
+  const requestedAt = new Date().toISOString()
+  const afterSequence = server.outputSequence
+  server.sendCommand(command)
+  const output = await waitForCondition(() => {
+    const afterCommand = server.outputRecords
+      .filter(record => record.sequence > afterSequence)
+      .map(record => record.text)
+      .join('')
+    const responseStart = afterCommand.lastIndexOf('System chat:')
+    return responseStart >= 0 ? afterCommand.slice(responseStart).trim() : null
+  }, {
+    signal,
+    timeoutMs: 3000,
+    label: `Vanilla response to diagnostic command: ${command}`
+  })
+  return {
+    command,
+    requestedAt,
+    responseAt: new Date().toISOString(),
+    outputSequence: server.outputSequence,
+    response: output.slice(-2000)
+  }
+}
+
 function makeBarrier (ids) {
   const expected = new Set(ids)
   const arrived = new Set()
@@ -654,15 +679,19 @@ async function runInventoryCraftCase (spec, context, server, shared) {
         'data get entity HarnessCrafter Pos',
         'data get entity HarnessCrafter Inventory'
       ]
-      const serverDiagnostics = { requestedAt: new Date().toISOString(), commands, errors: [] }
+      const serverDiagnostics = { requestedAt: new Date().toISOString(), commands, responses: [], errors: [] }
       for (const command of commands) {
+        if (signal.aborted) {
+          serverDiagnostics.errors.push({ command, message: abortError(signal).message })
+          break
+        }
         try {
-          server.sendCommand(command)
+          serverDiagnostics.responses.push(await queryServerDiagnostic(server, command, signal))
         } catch (diagnosticError) {
           serverDiagnostics.errors.push({ command, message: diagnosticError.message })
+          if (signal.aborted) break
         }
       }
-      await delay(250, signal)
       handoffDiagnostics.serverDiagnostics = serverDiagnostics
     }
     context.emitEvent('same-scene-item-pickup-diagnostics', handoffDiagnostics)
@@ -1312,6 +1341,9 @@ function launchServer (port, serverWorldDirectory, javaTempDirectory) {
     signalCode: null,
     spawnError: null,
     recentOutput: '',
+    outputSequence: 0,
+    outputHistoryBytes: 0,
+    outputRecords: [],
     processTree: {
       rootIdentity: null,
       descendants: new Map(),
@@ -1336,7 +1368,14 @@ function launchServer (port, serverWorldDirectory, javaTempDirectory) {
     ready: deferred()
   }
   const onOutput = chunk => {
-    server.recentOutput = `${server.recentOutput}${chunk.toString('utf8')}`.slice(-8000)
+    const text = chunk.toString('utf8')
+    server.recentOutput = `${server.recentOutput}${text}`.slice(-8000)
+    server.outputSequence++
+    server.outputRecords.push({ sequence: server.outputSequence, text })
+    server.outputHistoryBytes += text.length
+    while (server.outputRecords.length > 128 || server.outputHistoryBytes > 16000) {
+      server.outputHistoryBytes -= server.outputRecords.shift().text.length
+    }
     if (/Done \([\d.]+s\)!/.test(server.recentOutput)) server.ready.resolve(server)
   }
   child.stdout.on('data', onOutput)
@@ -1829,4 +1868,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { main }
+module.exports = { main, queryServerDiagnostic }
