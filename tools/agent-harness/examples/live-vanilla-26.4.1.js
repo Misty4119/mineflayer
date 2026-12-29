@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs/promises')
 const net = require('node:net')
@@ -11,11 +12,41 @@ const { AgentHarnessManager } = require('../manager')
 
 const SERVER_DIRECTORY = 'F:\\Mineflayer-Development\\servers\\vanilla-26.4.1'
 const SERVER_JAR = path.join(SERVER_DIRECTORY, 'server-26.4.1.jar')
+const REQUIRED_TASK_ROOT = 'F:\\Mineflayer-Development\\rc2'
+const REPOSITORY_ROOT = path.resolve(__dirname, '../../..')
+const TASK_ROOT = path.resolve(REPOSITORY_ROOT, '..', '..')
+const RUNTIME_ROOT = path.join(TASK_ROOT, 'agent-harness-runtime', 'live-vanilla-26.4.1')
+const RUNS_ROOT = path.join(RUNTIME_ROOT, 'runs')
+const WORLDS_ROOT = path.join(RUNTIME_ROOT, 'worlds')
 const CASE_TIMEOUT_MS = 120000
 const SERVER_START_TIMEOUT_MS = 120000
 const SERVER_STOP_TIMEOUT_MS = 10000
-const RUN_ID = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`
-const OUTPUT_DIRECTORY = path.join(os.tmpdir(), 'mineflayer-agent-harness', 'live-vanilla-26.4.1', RUN_ID)
+const RUN_ID = createRunId()
+const RUN_DIRECTORY = path.join(RUNS_ROOT, RUN_ID)
+const OUTPUT_DIRECTORY = path.join(RUN_DIRECTORY, 'evidence')
+const JAVA_TEMP_DIRECTORY = path.join(RUN_DIRECTORY, 'java-temp')
+
+function createRunId () {
+  const timestamp = new Date().toISOString().replace(/[-:.TZ]/g, '')
+  const runId = `${timestamp}-${process.pid}-${crypto.randomBytes(8).toString('hex')}`
+  if (runId.length > 48 || !/^[A-Za-z0-9-]+$/.test(runId)) throw new Error('Could not create a bounded safe run ID')
+  return runId
+}
+
+function isPathWithin (root, candidate) {
+  const relative = path.relative(path.resolve(root), path.resolve(candidate))
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
+
+function verifyTaskRoot () {
+  if (process.platform !== 'win32') throw new Error('This acceptance runner requires the F: task workspace')
+  if (path.resolve(TASK_ROOT).toLowerCase() !== path.resolve(REQUIRED_TASK_ROOT).toLowerCase()) {
+    throw new Error(`Refusing to write outside the required task root: ${TASK_ROOT}`)
+  }
+  for (const candidate of [RUNTIME_ROOT, RUNS_ROOT, WORLDS_ROOT, RUN_DIRECTORY, OUTPUT_DIRECTORY, JAVA_TEMP_DIRECTORY]) {
+    if (!isPathWithin(TASK_ROOT, candidate)) throw new Error(`Runtime path escaped the F: task root: ${candidate}`)
+  }
+}
 
 const CASES = [
   { id: 'A-movement-world', identity: 'HarnessMover', class: 'headless', timeoutMs: CASE_TIMEOUT_MS },
@@ -559,10 +590,16 @@ function serverProperties (port) {
   ].join('\n')
 }
 
-function launchServer (port, serverWorldDirectory) {
-  const child = spawn('java', ['-Xms512M', '-Xmx1536M', '-jar', SERVER_JAR, 'nogui'], {
+function launchServer (port, serverWorldDirectory, javaTempDirectory) {
+  const child = spawn('java', [`-Djava.io.tmpdir=${javaTempDirectory}`, '-Xms512M', '-Xmx1536M', '-jar', SERVER_JAR, 'nogui'], {
     cwd: serverWorldDirectory,
     windowsHide: true,
+    env: {
+      ...process.env,
+      TMP: javaTempDirectory,
+      TEMP: javaTempDirectory,
+      TMPDIR: javaTempDirectory
+    },
     stdio: ['pipe', 'pipe', 'pipe']
   })
   const server = {
@@ -716,7 +753,6 @@ function overlapSummary (results) {
 }
 
 async function writeRunReport (report) {
-  await fs.mkdir(OUTPUT_DIRECTORY, { recursive: true })
   await fs.writeFile(path.join(OUTPUT_DIRECTORY, 'live-run.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8')
 }
 
@@ -727,11 +763,14 @@ async function main () {
   let serverWorldDirectory = null
   let server = null
   let manager = null
+  let outputDirectoryClaimed = false
+  let javaTempDirectoryCreated = false
   let jarSizeBytesAtPreflight = null
   let results = []
   let runError = null
   let serverCleanup = { stopped: false, reason: 'not-started' }
   let worldCleanup = { removed: false, reason: 'not-created' }
+  let javaTempCleanup = { removed: false, reason: 'not-created' }
   let interruptedWith = null
   const interrupt = signalName => {
     if (interruptedWith) return
@@ -746,15 +785,23 @@ async function main () {
   process.on('SIGTERM', onSigterm)
 
   try {
+    verifyTaskRoot()
+    await fs.mkdir(RUNS_ROOT, { recursive: true })
+    await fs.mkdir(WORLDS_ROOT, { recursive: true })
+    await fs.mkdir(RUN_DIRECTORY)
+    await fs.mkdir(OUTPUT_DIRECTORY)
+    outputDirectoryClaimed = true
+    await fs.mkdir(JAVA_TEMP_DIRECTORY)
+    javaTempDirectoryCreated = true
     const { jarSizeBytes, authorizedEula } = await verifyServerPreconditions()
     if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
     jarSizeBytesAtPreflight = jarSizeBytes
     const port = await reserveLoopbackPort()
     if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
-    serverWorldDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'mineflayer-vanilla-26.4.1-world-'))
+    serverWorldDirectory = await fs.mkdtemp(path.join(WORLDS_ROOT, `world-${RUN_ID}-`))
     await fs.writeFile(path.join(serverWorldDirectory, 'eula.txt'), authorizedEula, 'utf8')
     await fs.writeFile(path.join(serverWorldDirectory, 'server.properties'), serverProperties(port), 'utf8')
-    server = launchServer(port, serverWorldDirectory)
+    server = launchServer(port, serverWorldDirectory, JAVA_TEMP_DIRECTORY)
     await startServer(server, shared.abortController.signal)
     process.stdout.write(`Vanilla 26.4.1 ready on 127.0.0.1:${port}; world is disposable.\n`)
 
@@ -801,6 +848,17 @@ async function main () {
     } else if (serverWorldDirectory) {
       worldCleanup = { removed: false, directory: serverWorldDirectory, reason: 'server exit was not confirmed' }
     }
+    if (javaTempDirectoryCreated && serverCleanup.stopped) {
+      try {
+        await fs.rm(JAVA_TEMP_DIRECTORY, { recursive: true, force: true })
+        javaTempCleanup = { removed: true }
+      } catch (error) {
+        javaTempCleanup = { removed: false, directory: JAVA_TEMP_DIRECTORY, error: error.message }
+        runError ||= { name: 'JavaTempCleanupError', message: error.message }
+      }
+    } else if (javaTempDirectoryCreated) {
+      javaTempCleanup = { removed: false, directory: JAVA_TEMP_DIRECTORY, reason: 'server exit was not confirmed' }
+    }
     process.removeListener('SIGINT', onSigint)
     process.removeListener('SIGTERM', onSigterm)
   }
@@ -820,6 +878,7 @@ async function main () {
       host: '127.0.0.1',
       port: server?.port ?? null,
       temporaryWorldDirectory: serverWorldDirectory,
+      javaTempDirectory: JAVA_TEMP_DIRECTORY,
       process: server
         ? {
             pid: server.pid,
@@ -832,7 +891,7 @@ async function main () {
             resourceUsage: serverCleanup.resourceUsage ?? null
           }
         : null,
-      cleanup: { server: serverCleanup, disposableWorld: worldCleanup }
+      cleanup: { server: serverCleanup, disposableWorld: worldCleanup, javaTemp: javaTempCleanup }
     },
     clients: results.map(result => ({
       id: result.id,
@@ -861,14 +920,16 @@ async function main () {
     jarSizeBytesAtPreflight,
     error: runError,
     interruptedWith,
-    resultsFile: path.join(OUTPUT_DIRECTORY, 'results.json'),
-    outputDirectory: OUTPUT_DIRECTORY
+    resultsFile: outputDirectoryClaimed ? path.join(OUTPUT_DIRECTORY, 'results.json') : null,
+    outputDirectory: outputDirectoryClaimed ? OUTPUT_DIRECTORY : null,
+    runtimeRoot: RUNTIME_ROOT
   }
-  await writeRunReport(report)
+  if (outputDirectoryClaimed) await writeRunReport(report)
   process.stdout.write(`${JSON.stringify({
-    outputDirectory: OUTPUT_DIRECTORY,
+    outputDirectory: outputDirectoryClaimed ? OUTPUT_DIRECTORY : null,
     resultsFile: report.resultsFile,
-    runReport: path.join(OUTPUT_DIRECTORY, 'live-run.json'),
+    runReport: outputDirectoryClaimed ? path.join(OUTPUT_DIRECTORY, 'live-run.json') : null,
+    runtimeRoot: RUNTIME_ROOT,
     overlap,
     reconnect: shared.reconnect,
     states: results.map(result => ({ id: result.id, state: result.state })),

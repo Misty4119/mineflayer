@@ -10,7 +10,9 @@ node tools/agent-harness/examples/live-vanilla-26.4.1.js
 
 The runner checks for the exact local jar at `F:\Mineflayer-Development\servers\vanilla-26.4.1\server-26.4.1.jar` and requires an existing `eula=true` in that source directory. It does not modify the source server directory. It makes a new temporary world, writes a loopback-only offline server configuration, starts that jar, then runs three offline Mineflayer identities with a headless concurrency cap of three.
 
-The output directory is printed at the end and is under the OS temp directory. `results.json` contains manager case records and their start/end timestamps. Each case has `result.json`, `events.jsonl`, and `logs.jsonl`. `live-run.json` records case interval overlap, server process lifecycle, Node/host metrics, reconnect observations, cleanup outcome, and the explicit visual-evidence boundary.
+The task root is derived from the worktree and must resolve to `F:\Mineflayer-Development\rc2`. Runtime artifacts are stored under `F:\Mineflayer-Development\rc2\agent-harness-runtime\live-vanilla-26.4.1`; the runner fails before creating runtime paths if that root does not match. The fresh world and Java temp directory are both placed there, with the JVM temp property and environment directed to the per-run F: directory. No world, runtime, or evidence file is written under the OS temp directory or C:.
+
+Every invocation creates a 48-character-maximum run ID from a UTC timestamp, process ID, and random suffix. It claims a new `runs/<run-id>/` directory exclusively, then writes evidence in its `evidence/` child. A directory collision fails before writing to that run path. `results.json` contains manager case records and their start/end timestamps. Each case has `result.json`, `events.jsonl`, and `logs.jsonl`. `live-run.json` records case interval overlap, server process lifecycle, Node/host metrics, reconnect observations, cleanup outcome, and the explicit visual-evidence boundary. Completed evidence directories are retained until manually removed; the runner does not automatically prune or delete old results.
 
 Expected successful cases:
 
@@ -24,11 +26,11 @@ The one-unit bread handoff is an attempt with an observer and recipient check. A
 
 Each Mineflayer connection is registered with `AgentHarnessManager` and closed during case cleanup. Reconnect replaces A's first connection with a second connection under the same offline identity; both are registered for cleanup. Case timeouts, errors, and process signals abort sibling waits so the manager can settle and close all clients.
 
-The supervisor owns the Java child process. It requests a normal `stop`, waits for exit, and escalates to `SIGTERM` and then `SIGKILL` with bounded waits. It removes the uniquely generated temp world only after confirming the server process exited. If it cannot confirm exit, it returns a failure and preserves/reports the temporary world path rather than deleting files that may still be in use. The original authorized server directory and active user client are never used as the working world or connection target.
+The supervisor owns the Java child process. It requests a normal `stop`, waits for exit, and escalates to `SIGTERM` and then `SIGKILL` with bounded waits. It removes only this run's unique world and Java temp directory after confirming the server process exited. If it cannot confirm exit, it returns a failure and preserves/reports those current-run paths rather than deleting files that may still be in use. Older evidence is never part of cleanup. The original authorized server directory and active user client are never used as the working world or connection target.
 
 ## Validation boundary
 
-This implementation was not launched against Vanilla and no integration acceptance was run. That run is intentionally deferred until review. Static validation is limited to syntax and lint checks; no new test files were added.
+This implementation was not launched against Vanilla and no integration acceptance was run. That run is intentionally deferred until review. Static validation covers syntax, lint, and whitespace checks; no new test files were added.
 
 Static checks run:
 
@@ -36,6 +38,7 @@ Static checks run:
 node --check tools/agent-harness/examples/live-vanilla-26.4.1.js                       passed
 npx standard tools/agent-harness/examples/live-vanilla-26.4.1.js                      passed
 npx standard-markdown tools/agent-harness/README.md tools/agent-harness/live-vanilla-26.4.1-report.md  passed
+git diff --check                                                                      passed
 ```
 
 No unit, internal, external, or live-server tests were run for this change.
