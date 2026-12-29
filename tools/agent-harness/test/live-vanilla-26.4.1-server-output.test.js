@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { queryServerDiagnostic } = require('../examples/live-vanilla-26.4.1')
+const { collectServerDiagnostics, queryServerDiagnostic } = require('../examples/live-vanilla-26.4.1')
 
 test('diagnostic query captures the corresponding bounded server response', async () => {
   const server = {
@@ -32,4 +32,19 @@ test('aborted diagnostic query rejects promptly for the caller to preserve as an
   abort.abort(new Error('sibling case failed'))
 
   await assert.rejects(query, /sibling case failed/)
+})
+
+test('late diagnostic responses cannot be assigned to a later command after timeout', async () => {
+  const calls = []
+  const commands = ['item data', 'receiver position', 'receiver inventory']
+  const diagnostics = await collectServerDiagnostics({}, commands, new AbortController().signal, async (server, command) => {
+    calls.push(command)
+    if (command === 'item data') throw new Error('diagnostic response timed out')
+    return { command, response: 'unexpected' }
+  })
+
+  assert.deepEqual(calls, ['item data'])
+  assert.equal(diagnostics.responses.length, 0)
+  assert.deepEqual(diagnostics.errors, [{ command: 'item data', message: 'diagnostic response timed out' }])
+  assert.deepEqual(diagnostics.skippedCommands, ['receiver position', 'receiver inventory'])
 })

@@ -367,6 +367,25 @@ async function queryServerDiagnostic (server, command, signal) {
   }
 }
 
+async function collectServerDiagnostics (server, commands, signal, query = queryServerDiagnostic) {
+  const diagnostics = { requestedAt: new Date().toISOString(), commands, responses: [], errors: [], skippedCommands: [] }
+  for (const [index, command] of commands.entries()) {
+    if (signal.aborted) {
+      diagnostics.errors.push({ command, message: abortError(signal).message })
+      diagnostics.skippedCommands = commands.slice(index + 1)
+      break
+    }
+    try {
+      diagnostics.responses.push(await query(server, command, signal))
+    } catch (error) {
+      diagnostics.errors.push({ command, message: error.message })
+      diagnostics.skippedCommands = commands.slice(index + 1)
+      break
+    }
+  }
+  return diagnostics
+}
+
 function makeBarrier (ids) {
   const expected = new Set(ids)
   const arrived = new Set()
@@ -679,19 +698,7 @@ async function runInventoryCraftCase (spec, context, server, shared) {
         'data get entity HarnessCrafter Pos',
         'data get entity HarnessCrafter Inventory'
       ]
-      const serverDiagnostics = { requestedAt: new Date().toISOString(), commands, responses: [], errors: [] }
-      for (const command of commands) {
-        if (signal.aborted) {
-          serverDiagnostics.errors.push({ command, message: abortError(signal).message })
-          break
-        }
-        try {
-          serverDiagnostics.responses.push(await queryServerDiagnostic(server, command, signal))
-        } catch (diagnosticError) {
-          serverDiagnostics.errors.push({ command, message: diagnosticError.message })
-          if (signal.aborted) break
-        }
-      }
+      const serverDiagnostics = await collectServerDiagnostics(server, commands, signal)
       handoffDiagnostics.serverDiagnostics = serverDiagnostics
     }
     context.emitEvent('same-scene-item-pickup-diagnostics', handoffDiagnostics)
@@ -1868,4 +1875,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { main, queryServerDiagnostic }
+module.exports = { collectServerDiagnostics, main, queryServerDiagnostic }
