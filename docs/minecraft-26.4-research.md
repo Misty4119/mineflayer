@@ -42,10 +42,17 @@ The final source-tree evidence recorded on 2026-12-29 includes:
 
 - Mineflayer lint and TypeScript declaration compilation passed.
 - The combined internal, gameplay, protocol-resource-limit, 26.3 regression, and 26.4/26.4.1 compatibility run completed with 973 passing, 77 pending, and 0 failing tests.
-- The exact 26.4.1 offline Vanilla external suite completed with 63 passing and 0 pending/failing tests.
+- The final `node-minecraft-protocol` package suite completed with 7,349 passing, 79 pending, and 0 failing tests; lint passed. The suite covers 26.4.1 login-option rejection without credentials, bundle packet decoding, and the supported older protocol matrix.
+- The `prismarine-chunk` package suite completed with 402 passing and 0 failing tests; lint passed. This includes 26.4.1 Java chunk, palette, light-mask, fluid-count, and oversized-palette cases, plus the Bedrock fixture matrix.
+- The `prismarine-item` package suite and TypeScript check completed with 304 passing and 0 failing tests; lint passed. The 26.4.1 component-hash, registry, and full-width custom-data cases passed.
+- The `prismarine-physics` package suite completed with 59 passing and 0 failing tests; lint passed. It covers the 26.4 movement paths and server-granted flight while retaining 26.2/26.3 regression cases.
+- The `prismarine-windows` package suite completed with 29 passing, 1 pending, and 0 failing tests; lint passed. The 26.4/26.4.1 native menu IDs, component-preserving slot operations, and custom-data split/merge cases passed.
+- The exact 26.4.1 offline Vanilla external suite completed with 63 passing, 0 pending, and 0 failing tests. The shared fixture reset clears control state and stale velocity between cases so the elytra-to-enchanting sequence starts from a stable state.
 - `minecraft-data` completed with 1,977 passing and 1 pending test.
+- A clean `npm ci` completed from the final Mineflayer master worktree. `npm ls` and runtime resolution checks found the local file packages, protocol 779/data version 5141, and SHA-256 comparisons matched selected installed package files to their final source worktrees. npm reported 23 dependency audit findings (1 low, 13 moderate, 8 high, 1 critical); no automated audit fix was run.
 - Paper 26.4.1 build 94 beta and Canvas 26.4.1 build 1073 beta both passed the plugin fixture's protocol-visible acceptance checks. These are results for those exact beta builds, not all Paper/Canvas releases.
-- The five-minute, three-bot Vanilla stability run is recorded in the final report with connection/reconnect, heap, listener, process CPU, and working-set measurements.
+- The five-minute, three-bot Vanilla stability run lasted 300,007 ms with 3 controlled reconnects, 19 samples, and 0 errors. Mineflayer heap increased by 32,689,824 bytes (31.2 MiB); bot listener counts stayed at 24 and world listener counts at 3 in first/last samples. The Node process used 11.453 s user plus 2.609 s system CPU. The server process had 23 telemetry samples, 30.92 s CPU growth, 1,056.4–1,156.4 MiB working set, and 1,355.3–1,422.9 MiB private memory.
+- The main-branch Paper 26.4.1 build 94 beta and Canvas build 1073 beta plugin fixture runs both emitted a JSON `PASS` record across the protocol-visible acceptance checks.
 
 The final HTML report has the detailed matrix, exact per-repository commit IDs, commands, numeric measurements, and items that remain unverified. No test result is inferred from a version string or a successful login alone.
 
