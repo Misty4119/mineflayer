@@ -1,6 +1,10 @@
 const { spawnSync } = require('child_process')
 
-const DEFAULT_STOP_TIMEOUT = 10000
+// minecraft-wrap's WrapServer.stopServer() kills only its direct Java child
+// after 10 seconds. Fire this helper first so Windows taskkill /T can still
+// see and terminate the entire descendant tree.
+const WRAPPER_STOP_TIMEOUT = 10000
+const DEFAULT_STOP_TIMEOUT = WRAPPER_STOP_TIMEOUT - 2000
 
 function forceKillProcessTree (server) {
   if (!server) return
@@ -110,6 +114,7 @@ function cleanupExternalTest ({ wrap, getBot = () => null, deleteServerData = tr
 
 module.exports = {
   DEFAULT_STOP_TIMEOUT,
+  WRAPPER_STOP_TIMEOUT,
   forceKillProcessTree,
   stopExternalServer,
   cleanupExternalTest
