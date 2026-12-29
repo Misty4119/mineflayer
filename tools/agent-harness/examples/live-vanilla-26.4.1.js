@@ -696,7 +696,9 @@ async function runInventoryCraftCase (spec, context, server, shared) {
       const commands = [
         'execute as HarnessCrafter at @s run data get entity @e[type=minecraft:item,sort=nearest,limit=1]',
         'data get entity HarnessCrafter Pos',
-        'data get entity HarnessCrafter Inventory'
+        'data get entity HarnessCrafter Inventory',
+        'data get entity HarnessMover Pos',
+        'data get entity HarnessMover Inventory'
       ]
       const serverDiagnostics = await collectServerDiagnostics(server, commands, signal)
       handoffDiagnostics.serverDiagnostics = serverDiagnostics
