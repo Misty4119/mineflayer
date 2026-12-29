@@ -1,0 +1,86 @@
+'use strict'
+
+function processIdentityKey (identity) {
+  return `${identity.pid}:${identity.createdAt}`
+}
+
+function processCreationTimeMs (createdAt) {
+  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{7})$/.exec(createdAt)
+  if (!match) return null
+  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6]), Number(match[7].slice(0, 3)))
+}
+
+function processIdentityMatches (row, identity) {
+  if (!row || !identity || row.pid !== identity.pid || row.createdAt !== identity.createdAt) return false
+  if (identity.parentPid != null && row.parentPid !== identity.parentPid) return false
+  if (identity.name && String(row.name).toLowerCase() !== identity.name.toLowerCase()) return false
+  if (identity.executablePath) {
+    if (!row.executablePath || row.executablePath.toLowerCase() !== identity.executablePath.toLowerCase()) return false
+  }
+  return true
+}
+
+function assessRootIdentity (row, { expectedPid, runnerPid, launchedAtMs, captureWindowMs }) {
+  const reject = reason => ({ accepted: false, reason })
+  if (!row || row.pid !== expectedPid) return reject('process PID did not match the spawned child')
+  if (row.parentPid !== runnerPid) return reject('process parent PID did not match this runner')
+  if (String(row.name).toLowerCase() !== 'java.exe') return reject('process name was not java.exe')
+  if (row.executablePath && !/(?:^|[\\/])java\.exe$/i.test(row.executablePath)) {
+    return reject('process executable path did not end in java.exe')
+  }
+  const creationMs = processCreationTimeMs(row.createdAt)
+  const launchDeltaMs = creationMs == null ? Infinity : Math.abs(creationMs - launchedAtMs)
+  if (launchDeltaMs > captureWindowMs) return { ...reject('process creation time did not match the spawn window'), launchDeltaMs }
+  return {
+    accepted: true,
+    launchDeltaMs,
+    identity: {
+      pid: row.pid,
+      parentPid: row.parentPid,
+      createdAt: row.createdAt,
+      name: row.name,
+      executablePath: row.executablePath || null
+    }
+  }
+}
+
+function findUntrackedDescendants (rows, rootIdentity, trackedDescendants) {
+  const trackedByKey = new Map([[processIdentityKey(rootIdentity), rootIdentity]])
+  const parentPids = new Set([rootIdentity.pid])
+  for (const identity of trackedDescendants.values()) {
+    trackedByKey.set(processIdentityKey(identity), identity)
+    parentPids.add(identity.pid)
+  }
+
+  const rowsByParent = new Map()
+  for (const row of rows) {
+    if (!rowsByParent.has(row.parentPid)) rowsByParent.set(row.parentPid, [])
+    rowsByParent.get(row.parentPid).push(row)
+  }
+
+  const queue = [...parentPids]
+  const visitedParents = new Set()
+  const untrackedByKey = new Map()
+  while (queue.length) {
+    const parentPid = queue.shift()
+    if (visitedParents.has(parentPid)) continue
+    visitedParents.add(parentPid)
+    for (const row of rowsByParent.get(parentPid) || []) {
+      const key = processIdentityKey(row)
+      const trackedIdentity = trackedByKey.get(key)
+      if (!processIdentityMatches(row, trackedIdentity)) {
+        untrackedByKey.set(key, { ...row, parentTrackedPid: parentPid })
+      }
+      if (!visitedParents.has(row.pid)) queue.push(row.pid)
+    }
+  }
+  return [...untrackedByKey.values()]
+}
+
+module.exports = {
+  assessRootIdentity,
+  findUntrackedDescendants,
+  processCreationTimeMs,
+  processIdentityKey,
+  processIdentityMatches
+}
