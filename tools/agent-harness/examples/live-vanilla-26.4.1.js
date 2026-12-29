@@ -25,6 +25,7 @@ const RUN_ID = createRunId()
 const RUN_DIRECTORY = path.join(RUNS_ROOT, RUN_ID)
 const OUTPUT_DIRECTORY = path.join(RUN_DIRECTORY, 'evidence')
 const JAVA_TEMP_DIRECTORY = path.join(RUN_DIRECTORY, 'java-temp')
+let canonicalTaskRoot = null
 
 function createRunId () {
   const timestamp = new Date().toISOString().replace(/[-:.TZ]/g, '')
@@ -38,14 +39,125 @@ function isPathWithin (root, candidate) {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
 }
 
-function verifyTaskRoot () {
+function samePath (first, second) {
+  return path.resolve(first).toLowerCase() === path.resolve(second).toLowerCase()
+}
+
+function rejectReparsePoint (stat, target) {
+  if (stat.isSymbolicLink()) throw new Error(`Refusing to use symlink/reparse point: ${target}`)
+}
+
+async function inspectDirectory (target, root = null) {
+  const absolute = path.resolve(target)
+  const before = await fs.lstat(absolute)
+  rejectReparsePoint(before, absolute)
+  if (!before.isDirectory()) throw new Error(`Expected a real directory: ${absolute}`)
+  const firstRealPath = await fs.realpath(absolute)
+  if (root && !isPathWithin(root, firstRealPath)) throw new Error(`Directory resolves outside the canonical task root: ${absolute}`)
+  const after = await fs.lstat(absolute)
+  rejectReparsePoint(after, absolute)
+  if (!after.isDirectory()) throw new Error(`Directory changed while validating: ${absolute}`)
+  const realPath = await fs.realpath(absolute)
+  if (root && !isPathWithin(root, realPath)) throw new Error(`Directory resolves outside the canonical task root: ${absolute}`)
+  return realPath
+}
+
+async function inspectAbsoluteDirectoryPath (target) {
+  const absolute = path.resolve(target)
+  const root = path.parse(absolute).root
+  let current = root
+  await inspectDirectory(current)
+  if (!samePath(await fs.realpath(current), current)) throw new Error(`Drive root resolves unexpectedly: ${current}`)
+  const components = absolute.slice(root.length).split(path.sep).filter(Boolean)
+  for (const component of components) {
+    current = path.join(current, component)
+    const realPath = await inspectDirectory(current)
+    if (!samePath(realPath, current)) throw new Error(`Path component resolves unexpectedly: ${current}`)
+  }
+  return await fs.realpath(absolute)
+}
+
+async function ensureSafeDirectory (target, { createMissing = false, exclusiveLeaf = false } = {}) {
+  if (!canonicalTaskRoot) throw new Error('Canonical task root has not been validated')
+  const absolute = path.resolve(target)
+  if (!isPathWithin(canonicalTaskRoot, absolute)) throw new Error(`Runtime path escaped the canonical task root: ${absolute}`)
+  const relative = path.relative(canonicalTaskRoot, absolute)
+  const components = relative ? relative.split(path.sep).filter(Boolean) : []
+  let current = canonicalTaskRoot
+  await inspectDirectory(current, canonicalTaskRoot)
+
+  for (let index = 0; index < components.length; index++) {
+    await inspectDirectory(current, canonicalTaskRoot)
+    const next = path.join(current, components[index])
+    let exists = false
+    try {
+      await fs.lstat(next)
+      exists = true
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+
+    if (exists) {
+      await inspectDirectory(next, canonicalTaskRoot)
+      if (exclusiveLeaf && index === components.length - 1) throw new Error(`Run path already exists; refusing to overwrite: ${next}`)
+    } else {
+      if (!createMissing) throw new Error(`Required runtime directory is missing: ${next}`)
+      await inspectDirectory(current, canonicalTaskRoot)
+      try {
+        await fs.mkdir(next)
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+        await inspectDirectory(next, canonicalTaskRoot)
+        if (exclusiveLeaf && index === components.length - 1) throw new Error(`Run path was claimed concurrently; refusing to overwrite: ${next}`)
+      }
+      await inspectDirectory(next, canonicalTaskRoot)
+    }
+    current = next
+  }
+  return await inspectDirectory(current, canonicalTaskRoot)
+}
+
+async function inspectRegularFile (target, root) {
+  const absolute = path.resolve(target)
+  if (root && !isPathWithin(root, absolute)) throw new Error(`File path escaped its canonical parent root: ${absolute}`)
+  const before = await fs.lstat(absolute)
+  rejectReparsePoint(before, absolute)
+  if (!before.isFile()) throw new Error(`Expected a regular file: ${absolute}`)
+  const realPath = await fs.realpath(absolute)
+  if (root && !isPathWithin(root, realPath)) throw new Error(`File resolves outside its canonical parent root: ${absolute}`)
+  const after = await fs.lstat(absolute)
+  rejectReparsePoint(after, absolute)
+  if (!after.isFile()) throw new Error(`File changed while validating: ${absolute}`)
+  const finalRealPath = await fs.realpath(absolute)
+  if (root && !isPathWithin(root, finalRealPath)) throw new Error(`File resolves outside its canonical parent root: ${absolute}`)
+  return { stat: after, realPath: finalRealPath }
+}
+
+async function verifyRegularFile (target) {
+  const absolute = path.resolve(target)
+  if (!isPathWithin(canonicalTaskRoot, absolute)) throw new Error(`Runtime file escaped the canonical task root: ${absolute}`)
+  await ensureSafeDirectory(path.dirname(absolute))
+  return inspectRegularFile(absolute, canonicalTaskRoot)
+}
+
+async function writeNewFile (directory, filename, contents) {
+  await ensureSafeDirectory(directory)
+  const target = path.join(directory, filename)
+  if (!isPathWithin(canonicalTaskRoot, target)) throw new Error(`Runtime file escaped the canonical task root: ${target}`)
+  await ensureSafeDirectory(directory)
+  await fs.writeFile(target, contents, { encoding: 'utf8', flag: 'wx' })
+  await verifyRegularFile(target)
+}
+
+async function verifyTaskRoot () {
   if (process.platform !== 'win32') throw new Error('This acceptance runner requires the F: task workspace')
   if (path.resolve(TASK_ROOT).toLowerCase() !== path.resolve(REQUIRED_TASK_ROOT).toLowerCase()) {
     throw new Error(`Refusing to write outside the required task root: ${TASK_ROOT}`)
   }
-  for (const candidate of [RUNTIME_ROOT, RUNS_ROOT, WORLDS_ROOT, RUN_DIRECTORY, OUTPUT_DIRECTORY, JAVA_TEMP_DIRECTORY]) {
-    if (!isPathWithin(TASK_ROOT, candidate)) throw new Error(`Runtime path escaped the F: task root: ${candidate}`)
-  }
+  await inspectAbsoluteDirectoryPath(REQUIRED_TASK_ROOT)
+  canonicalTaskRoot = await fs.realpath(REQUIRED_TASK_ROOT)
+  if (!samePath(canonicalTaskRoot, REQUIRED_TASK_ROOT)) throw new Error('Canonical task root did not resolve to the required F: task root')
+  await inspectDirectory(canonicalTaskRoot, canonicalTaskRoot)
 }
 
 const CASES = [
@@ -547,14 +659,29 @@ async function reserveLoopbackPort () {
 
 async function verifyServerPreconditions () {
   if (process.platform !== 'win32') throw new Error('This acceptance runner requires the exact Windows server path F:\\Mineflayer-Development\\servers\\vanilla-26.4.1')
-  const jar = await fs.stat(SERVER_JAR).catch(() => null)
-  if (!jar?.isFile()) throw new Error(`Exact Vanilla 26.4.1 jar is missing: ${SERVER_JAR}`)
+  const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(SERVER_DIRECTORY)
+  if (!samePath(canonicalServerDirectory, SERVER_DIRECTORY)) throw new Error('Vanilla server directory resolves through an unexpected path')
+  const jar = await inspectRegularFile(SERVER_JAR, canonicalServerDirectory).catch(error => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!jar) throw new Error(`Exact Vanilla 26.4.1 jar is missing: ${SERVER_JAR}`)
   const sourceEulaPath = path.join(SERVER_DIRECTORY, 'eula.txt')
-  const authorizedEula = await fs.readFile(sourceEulaPath, 'utf8').catch(() => '')
+  await inspectRegularFile(sourceEulaPath, canonicalServerDirectory)
+  const authorizedEula = await fs.readFile(sourceEulaPath, 'utf8')
+  await inspectRegularFile(sourceEulaPath, canonicalServerDirectory)
   if (!/^\s*eula\s*=\s*true\s*$/mi.test(authorizedEula)) {
     throw new Error(`Refusing to start: existing EULA authorization is missing from ${sourceEulaPath}`)
   }
-  return { jarSizeBytes: jar.size, authorizedEula }
+  return { jarSizeBytes: jar.stat.size, authorizedEula }
+}
+
+async function verifyServerJar (expectedSize) {
+  const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(SERVER_DIRECTORY)
+  if (!samePath(canonicalServerDirectory, SERVER_DIRECTORY)) throw new Error('Vanilla server directory resolves through an unexpected path')
+  const jar = await inspectRegularFile(SERVER_JAR, canonicalServerDirectory)
+  if (jar.stat.size !== expectedSize) throw new Error('Vanilla server jar changed after preflight')
+  return jar
 }
 
 function serverProperties (port) {
@@ -720,6 +847,78 @@ async function stopServer (server) {
   }
 }
 
+async function verifyTreeForRemoval (directory) {
+  await ensureSafeDirectory(directory)
+  const entries = await fs.readdir(directory)
+  for (const name of entries) {
+    if (name === '.' || name === '..') throw new Error(`Unexpected directory entry in cleanup target: ${directory}`)
+    const child = path.join(directory, name)
+    if (!isPathWithin(canonicalTaskRoot, child)) throw new Error(`Cleanup entry escaped the canonical task root: ${child}`)
+    const before = await fs.lstat(child)
+    rejectReparsePoint(before, child)
+    const realPath = await fs.realpath(child)
+    if (!isPathWithin(canonicalTaskRoot, realPath)) throw new Error(`Cleanup entry resolves outside the canonical task root: ${child}`)
+    const after = await fs.lstat(child)
+    rejectReparsePoint(after, child)
+    if (after.isDirectory()) {
+      await verifyTreeForRemoval(child)
+    } else if (!after.isFile()) {
+      throw new Error(`Refusing to recursively remove special filesystem entry: ${child}`)
+    }
+  }
+}
+
+async function removeOwnedDirectory (directory, expectedParent, expectedPrefix) {
+  const absolute = path.resolve(directory)
+  const parent = path.resolve(expectedParent)
+  if (!samePath(path.dirname(absolute), parent)) throw new Error(`Cleanup target is not a direct child of its owned parent: ${absolute}`)
+  if (!path.basename(absolute).startsWith(expectedPrefix)) throw new Error(`Cleanup target does not match this run's unique prefix: ${absolute}`)
+  await ensureSafeDirectory(parent)
+  await verifyTreeForRemoval(absolute)
+  await ensureSafeDirectory(parent)
+  await ensureSafeDirectory(absolute)
+  await fs.rm(absolute, { recursive: true, force: false })
+  try {
+    await fs.lstat(absolute)
+    throw new Error(`Cleanup target still exists after removal: ${absolute}`)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+}
+
+async function prepareCaseOutputDirectories () {
+  for (const spec of CASES) {
+    const caseDirectory = path.join(OUTPUT_DIRECTORY, spec.id)
+    await ensureSafeDirectory(caseDirectory, { createMissing: true, exclusiveLeaf: true })
+    const attemptDirectory = path.join(caseDirectory, 'attempt-1')
+    await ensureSafeDirectory(attemptDirectory, { createMissing: true, exclusiveLeaf: true })
+    await writeNewFile(attemptDirectory, 'events.jsonl', '')
+    await writeNewFile(attemptDirectory, 'logs.jsonl', '')
+    await writeNewFile(attemptDirectory, 'result.json', '')
+  }
+  await verifyEvidenceDirectories()
+}
+
+async function verifyEvidenceDirectories () {
+  await ensureSafeDirectory(RUN_DIRECTORY)
+  await ensureSafeDirectory(OUTPUT_DIRECTORY)
+  for (const spec of CASES) {
+    const attemptDirectory = path.join(OUTPUT_DIRECTORY, spec.id, 'attempt-1')
+    await ensureSafeDirectory(attemptDirectory)
+    for (const filename of ['events.jsonl', 'logs.jsonl', 'result.json']) {
+      await verifyRegularFile(path.join(attemptDirectory, filename))
+    }
+  }
+}
+
+async function verifyCurrentRunDirectories () {
+  await ensureSafeDirectory(RUNTIME_ROOT)
+  await ensureSafeDirectory(RUNS_ROOT)
+  await ensureSafeDirectory(WORLDS_ROOT)
+  await ensureSafeDirectory(JAVA_TEMP_DIRECTORY)
+  await verifyEvidenceDirectories()
+}
+
 function processSnapshot () {
   return {
     at: new Date().toISOString(),
@@ -753,7 +952,7 @@ function overlapSummary (results) {
 }
 
 async function writeRunReport (report) {
-  await fs.writeFile(path.join(OUTPUT_DIRECTORY, 'live-run.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+  await writeNewFile(OUTPUT_DIRECTORY, 'live-run.json', `${JSON.stringify(report, null, 2)}\n`)
 }
 
 async function main () {
@@ -785,22 +984,30 @@ async function main () {
   process.on('SIGTERM', onSigterm)
 
   try {
-    verifyTaskRoot()
-    await fs.mkdir(RUNS_ROOT, { recursive: true })
-    await fs.mkdir(WORLDS_ROOT, { recursive: true })
-    await fs.mkdir(RUN_DIRECTORY)
-    await fs.mkdir(OUTPUT_DIRECTORY)
-    outputDirectoryClaimed = true
-    await fs.mkdir(JAVA_TEMP_DIRECTORY)
-    javaTempDirectoryCreated = true
+    await verifyTaskRoot()
     const { jarSizeBytes, authorizedEula } = await verifyServerPreconditions()
     if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
     jarSizeBytesAtPreflight = jarSizeBytes
     const port = await reserveLoopbackPort()
     if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
+    await ensureSafeDirectory(RUNTIME_ROOT, { createMissing: true })
+    await ensureSafeDirectory(RUNS_ROOT, { createMissing: true })
+    await ensureSafeDirectory(WORLDS_ROOT, { createMissing: true })
+    await ensureSafeDirectory(RUN_DIRECTORY, { createMissing: true, exclusiveLeaf: true })
+    await ensureSafeDirectory(OUTPUT_DIRECTORY, { createMissing: true, exclusiveLeaf: true })
+    outputDirectoryClaimed = true
+    await ensureSafeDirectory(JAVA_TEMP_DIRECTORY, { createMissing: true, exclusiveLeaf: true })
+    javaTempDirectoryCreated = true
+    await prepareCaseOutputDirectories()
+    await verifyCurrentRunDirectories()
+    await ensureSafeDirectory(WORLDS_ROOT)
     serverWorldDirectory = await fs.mkdtemp(path.join(WORLDS_ROOT, `world-${RUN_ID}-`))
-    await fs.writeFile(path.join(serverWorldDirectory, 'eula.txt'), authorizedEula, 'utf8')
-    await fs.writeFile(path.join(serverWorldDirectory, 'server.properties'), serverProperties(port), 'utf8')
+    await ensureSafeDirectory(serverWorldDirectory)
+    await writeNewFile(serverWorldDirectory, 'eula.txt', authorizedEula)
+    await writeNewFile(serverWorldDirectory, 'server.properties', serverProperties(port))
+    await verifyCurrentRunDirectories()
+    await ensureSafeDirectory(serverWorldDirectory)
+    await verifyServerJar(jarSizeBytesAtPreflight)
     server = launchServer(port, serverWorldDirectory, JAVA_TEMP_DIRECTORY)
     await startServer(server, shared.abortController.signal)
     process.stdout.write(`Vanilla 26.4.1 ready on 127.0.0.1:${port}; world is disposable.\n`)
@@ -812,8 +1019,10 @@ async function main () {
       limits: { headless: 3, rendered: 1 },
       runner: (spec, context) => runCase(spec, context, server, shared)
     })
+    await verifyCurrentRunDirectories()
     manager.startAll()
     results = await manager.waitForIdle()
+    await verifyEvidenceDirectories()
   } catch (error) {
     runError = { name: error.name || 'Error', message: error.message }
     shared.abortController.abort(error)
@@ -839,7 +1048,7 @@ async function main () {
     }
     if (serverWorldDirectory && serverCleanup.stopped) {
       try {
-        await fs.rm(serverWorldDirectory, { recursive: true, force: true })
+        await removeOwnedDirectory(serverWorldDirectory, WORLDS_ROOT, `world-${RUN_ID}-`)
         worldCleanup = { removed: true }
       } catch (error) {
         worldCleanup = { removed: false, directory: serverWorldDirectory, error: error.message }
@@ -850,7 +1059,7 @@ async function main () {
     }
     if (javaTempDirectoryCreated && serverCleanup.stopped) {
       try {
-        await fs.rm(JAVA_TEMP_DIRECTORY, { recursive: true, force: true })
+        await removeOwnedDirectory(JAVA_TEMP_DIRECTORY, RUN_DIRECTORY, 'java-temp')
         javaTempCleanup = { removed: true }
       } catch (error) {
         javaTempCleanup = { removed: false, directory: JAVA_TEMP_DIRECTORY, error: error.message }
@@ -874,7 +1083,7 @@ async function main () {
     server: {
       sourceDirectory: SERVER_DIRECTORY,
       jar: SERVER_JAR,
-      jarSizeBytes: (await fs.stat(SERVER_JAR).catch(() => null))?.size ?? null,
+      jarSizeBytes: jarSizeBytesAtPreflight,
       host: '127.0.0.1',
       port: server?.port ?? null,
       temporaryWorldDirectory: serverWorldDirectory,
@@ -924,7 +1133,18 @@ async function main () {
     outputDirectory: outputDirectoryClaimed ? OUTPUT_DIRECTORY : null,
     runtimeRoot: RUNTIME_ROOT
   }
-  if (outputDirectoryClaimed) await writeRunReport(report)
+  if (outputDirectoryClaimed) {
+    await verifyEvidenceDirectories()
+    const batch = {
+      schemaVersion: 1,
+      runId: RUN_ID,
+      startedAt: runStartedAt,
+      endedAt: runEndedAt,
+      results
+    }
+    await writeNewFile(OUTPUT_DIRECTORY, 'results.json', `${JSON.stringify(batch, null, 2)}\n`)
+    await writeRunReport(report)
+  }
   process.stdout.write(`${JSON.stringify({
     outputDirectory: outputDirectoryClaimed ? OUTPUT_DIRECTORY : null,
     resultsFile: report.resultsFile,
