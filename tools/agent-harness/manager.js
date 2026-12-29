@@ -367,6 +367,8 @@ class AgentHarnessManager {
     const scope = new ResourceScope()
     let resolveInterruption
     let timeoutHandle
+    let terminalState
+    let captureOpen = true
     const interruption = new Promise(resolve => { resolveInterruption = resolve })
     record._cancel = (kind) => {
       if (record.state !== 'running') return
@@ -375,6 +377,7 @@ class AgentHarnessManager {
     }
 
     const capture = (collection, droppedKey, item) => {
+      if (!captureOpen) return
       if (record[collection].length >= this.maxCaptureEntries) {
         record[droppedKey]++
         return
@@ -449,20 +452,22 @@ class AgentHarnessManager {
       .then(async outcome => {
         clearTimeout(timeoutHandle)
         if (outcome.kind === 'completed') {
-          record.state = 'passed'
+          terminalState = 'passed'
           record.result = redact(outcome.result === undefined ? null : outcome.result)
         } else if (outcome.kind === 'failed') {
-          record.state = 'failed'
+          terminalState = 'failed'
           record.error = redact(outcome.error)
         } else if (outcome.kind === 'timed_out') {
-          record.state = 'timed_out'
+          terminalState = 'timed_out'
           record.error = { name: 'TimeoutError', message: `Case timed out after ${record.timeoutMs} ms` }
         } else {
-          record.state = 'cancelled'
+          terminalState = 'cancelled'
           record.error = { name: 'AbortError', message: 'Case cancelled' }
         }
+        record.state = 'finalizing'
 
         const cleanupErrors = await scope.close()
+        captureOpen = false
         if (cleanupErrors.length > 0) {
           record.logs.push(redact({
             at: new Date().toISOString(),
@@ -470,36 +475,47 @@ class AgentHarnessManager {
             message: 'One or more owned resources failed to clean up',
             fields: { errors: cleanupErrors.map(error => redact(error)) }
           }))
-          if (record.state === 'passed') {
-            record.state = 'failed'
+          if (terminalState === 'passed') {
+            terminalState = 'failed'
             record.error = { name: 'CleanupError', message: 'One or more owned resources failed to clean up' }
           }
         }
-      })
-      .catch(error => {
-        record.state = 'failed'
-        record.error = redact(error)
-      })
-      .then(async () => {
         record.endedAt = new Date().toISOString()
         record._cancel = null
         try {
-          await this._trackWrite(this._persist(record))
+          const outputSnapshot = snapshot(record)
+          outputSnapshot.state = terminalState
+          await this._trackWrite(this._persist(record, outputSnapshot))
         } catch (error) {
-          record.state = 'failed'
+          terminalState = 'failed'
           record.error = redact({ name: 'OutputError', message: error.message })
+          const failedSnapshot = snapshot(record)
+          failedSnapshot.state = terminalState
+          await this._trackWrite(this._persist(record, failedSnapshot)).catch(() => {})
         }
       })
+      .catch(async error => {
+        captureOpen = false
+        record.state = 'finalizing'
+        terminalState = 'failed'
+        record.endedAt = new Date().toISOString()
+        record._cancel = null
+        record.error = redact(error)
+        const failedSnapshot = snapshot(record)
+        failedSnapshot.state = terminalState
+        await this._trackWrite(this._persist(record, failedSnapshot)).catch(() => {})
+      })
       .finally(() => {
+        captureOpen = false
         this.active[record.class]--
         record._cancel = null
+        record.state = terminalState || 'failed'
         this._pump()
         this._notifyIdle()
       })
   }
 
-  _persist (record) {
-    const result = snapshot(record)
+  _persist (record, result = snapshot(record)) {
     return fs.mkdir(record.outputDir, { recursive: true }).then(() => Promise.all([
       fs.writeFile(path.join(record.outputDir, 'events.jsonl'), record.events.map(item => JSON.stringify(item)).join('\n') + (record.events.length ? '\n' : ''), 'utf8'),
       fs.writeFile(path.join(record.outputDir, 'logs.jsonl'), record.logs.map(item => JSON.stringify(item)).join('\n') + (record.logs.length ? '\n' : ''), 'utf8'),
@@ -521,8 +537,9 @@ class AgentHarnessManager {
   }
 
   _isIdle () {
-    const activeOrQueued = [...this.records.values()].some(record => record.state === 'running' || record.state === 'queued')
-    return !activeOrQueued && this.writeTasks.size === 0
+    const activeOrQueued = [...this.records.values()].some(record => ['running', 'finalizing', 'queued'].includes(record.state))
+    const activeRuns = this.active.headless + this.active.rendered
+    return !activeOrQueued && activeRuns === 0 && this.writeTasks.size === 0
   }
 
   _notifyIdle () {

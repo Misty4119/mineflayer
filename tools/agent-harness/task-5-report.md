@@ -41,3 +41,31 @@ git diff --check                                          passed
 ```
 
 Concurrency limits are configurable, with a conservative default of one per class; they do not infer host CPU, memory, GPU, or VRAM capacity. Actual Mineflayer connection behavior and any real renderer adapter were not exercised, because the required tests use fake runners and this task must not launch a server or touch the active client.
+
+## Review fix — round 1
+
+The first review found that terminal state was visible before a runner's cleanup and output write finished. A retry could therefore mutate the same record and target output directory, and `waitForIdle()` could resolve while cleanup was still pending.
+
+Added a transient `finalizing` state that remains in place through cleanup and result persistence. `retry()` now accepts only fully finalized `failed` or `timed_out` cases, each attempt keeps its own output path, and idle detection includes active runs and finalization. Terminal state is published after the attempt's result file has been written. Event and log capture is sealed after cleanup so late runner continuations cannot mutate a finalized attempt.
+
+The deferred-cleanup regression test was run against the pre-fix manager and failed at the expected state assertion:
+
+```text
+node --test --test-name-pattern="keeps a failed attempt finalizing" tools/agent-harness/test/manager.test.js
+exit 1
+AssertionError: expected 'finalizing', received 'failed'
+```
+
+After the fix, the focused regression passed. It checks that immediate retry is rejected during cleanup, `waitForIdle()` stays pending, retry becomes available after persistence, and attempt 1's failure JSON remains unchanged beside attempt 2's success JSON.
+
+The final focused suite and lint checks passed after this fix:
+
+```text
+node --test tools/agent-harness/test/*.test.js
+tests 8
+pass 8
+fail 0
+npx standard tools/agent-harness                         passed
+npx standard-markdown tools/agent-harness/README.md tools/agent-harness/task-5-report.md  passed
+git diff --check                                          passed
+```

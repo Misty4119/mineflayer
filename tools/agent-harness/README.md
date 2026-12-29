@@ -53,7 +53,7 @@ async function main () {
 main().then(console.log)
 ```
 
-Use `startCase(id)`, `getStatus(id)`, `getResult(id)`, `cancel(id)`, and `retry(id)` to manage one case. Retry is allowed for `failed` or `timed_out` cases. A runner receives its case spec and a context with `signal`, `outputDir`, `emitEvent`, `log`, `listen`, `onAbort`, `setTimeout`, `setInterval`, `registerCleanup`, and `ownChild`. The manager removes registered listeners and timers, runs cleanup callbacks in reverse order, and terminates child processes passed to `ownChild` when the case settles. The CLI also calls manager cleanup on SIGINT and SIGTERM.
+Use `startCase(id)`, `getStatus(id)`, `getResult(id)`, `cancel(id)`, and `retry(id)` to manage one case. Retry is allowed for `failed` or `timed_out` cases after cleanup and output persistence finish. The transient `finalizing` state prevents an attempt from being retried while it is still closing. `waitForIdle()` includes cleanup and persistence. A runner receives its case spec and a context with `signal`, `outputDir`, `emitEvent`, `log`, `listen`, `onAbort`, `setTimeout`, `setInterval`, `registerCleanup`, and `ownChild`. The manager removes registered listeners and timers, runs cleanup callbacks in reverse order, and terminates child processes passed to `ownChild` when the case settles. The CLI also calls manager cleanup on SIGINT and SIGTERM.
 
 ## Shared-server coordination
 

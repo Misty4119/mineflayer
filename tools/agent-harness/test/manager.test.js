@@ -212,3 +212,68 @@ test('removes owned listeners and timers and stops an owned child process', asyn
   assert.equal(manager.getResult('owned').result.count, '5')
   assert.equal(manager.getResult('owned').result.at, '2026-12-30T00:00:00.000Z')
 })
+
+test('keeps a failed attempt finalizing until cleanup and persistence, then retries into isolated output', async (t) => {
+  const outputDir = await makeOutputDir()
+  t.after(() => fs.rm(outputDir, { recursive: true, force: true }))
+
+  let signalCleanupStarted
+  const cleanupStarted = new Promise(resolve => { signalCleanupStarted = resolve })
+  let releaseCleanup
+  const cleanupGate = new Promise(resolve => { releaseCleanup = resolve })
+  const manager = new AgentHarnessManager({
+    cases: [{ id: 'deferred', identity: 'Deferred Client', class: 'headless' }],
+    outputDir,
+    limits: { headless: 2, rendered: 1 },
+    runner: async (spec, context) => {
+      if (context.attempt === 1) {
+        context.registerCleanup(() => {
+          signalCleanupStarted()
+          return cleanupGate
+        })
+        throw new Error('first attempt failed')
+      }
+      return { attempt: context.attempt }
+    }
+  })
+
+  manager.startCase('deferred')
+  await cleanupStarted
+  const idlePromise = manager.waitForIdle()
+  let idleResolved = false
+  idlePromise.then(() => { idleResolved = true })
+
+  try {
+    assert.equal(manager.getStatus('deferred').state, 'finalizing')
+    await assert.rejects(manager.retry('deferred'), /cannot be retried from finalizing/)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(idleResolved, false)
+  } finally {
+    releaseCleanup()
+  }
+
+  const firstResults = await idlePromise
+  assert.equal(firstResults[0].state, 'failed')
+  assert.equal(firstResults[0].attempt, 1)
+  const firstOutputDir = firstResults[0].outputDir
+  const firstOutput = JSON.parse(await fs.readFile(path.join(firstOutputDir, 'result.json'), 'utf8'))
+  assert.equal(firstOutput.state, 'failed')
+  assert.equal(firstOutput.attempt, 1)
+  assert.equal(firstOutput.error.message, 'first attempt failed')
+
+  await manager.retry('deferred')
+  const secondResults = await manager.waitForIdle()
+  const secondResult = secondResults[0]
+  assert.equal(secondResult.state, 'passed')
+  assert.equal(secondResult.attempt, 2)
+  assert.notEqual(secondResult.outputDir, firstOutputDir)
+  assert.equal(secondResult.result.attempt, 2)
+
+  const preservedFirstOutput = JSON.parse(await fs.readFile(path.join(firstOutputDir, 'result.json'), 'utf8'))
+  const secondOutput = JSON.parse(await fs.readFile(path.join(secondResult.outputDir, 'result.json'), 'utf8'))
+  assert.equal(preservedFirstOutput.state, 'failed')
+  assert.equal(preservedFirstOutput.attempt, 1)
+  assert.equal(preservedFirstOutput.error.message, 'first attempt failed')
+  assert.equal(secondOutput.state, 'passed')
+  assert.equal(secondOutput.attempt, 2)
+})
