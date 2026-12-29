@@ -1,5 +1,7 @@
 import mineflayer = require('../../../index')
 import type { Shape } from 'prismarine-block'
+import { Block as BlockRuntimeExport } from 'prismarine-block'
+import type { Block as BlockInstance } from 'prismarine-block'
 import createBlock from 'prismarine-block'
 import createBiome from 'prismarine-biome'
 import ChatMessage, { processNbtMessage } from 'prismarine-chat'
@@ -14,6 +16,7 @@ import { Vec3 } from 'vec3'
 const registry = Registry('26.4.1')
 const data = minecraftData('26.4.1')
 const Block = createBlock(registry)
+const blockInstance: BlockInstance = new Block(0, 0, 0, 0)
 const Biome = createBiome(registry)
 const protocol = new ProtoDef()
 const compiler = new Compiler.ProtoDefCompiler()
@@ -73,4 +76,6 @@ if (data) {
   void [blockId, newFeature, secondCollisionBox]
 }
 
-void [parsedBlockName, blockShape, parsedBiomeName, windowTitle, chatText, clientSettings, originBlockName, customItemComponents, parsedNbtChat, endTagChat, compiledPacket, readSource]
+// @ts-expect-error Block is an instance type; the package exports the registry-bound constructor from createBlock().
+void BlockRuntimeExport
+void [parsedBlockName, blockShape, blockInstance, parsedBiomeName, windowTitle, chatText, clientSettings, originBlockName, customItemComponents, parsedNbtChat, endTagChat, compiledPacket, readSource]

@@ -213,6 +213,72 @@ test('removes owned listeners and timers and stops an owned child process', asyn
   assert.equal(manager.getResult('owned').result.at, '2026-12-30T00:00:00.000Z')
 })
 
+test('waits for an owned child to exit after SIGKILL before completing cleanup', async (t) => {
+  const outputDir = await makeOutputDir()
+  t.after(() => fs.rm(outputDir, { recursive: true, force: true }))
+
+  const child = new EventEmitter()
+  child.exitCode = null
+  child.signalCode = null
+  const signals = []
+  let exited = false
+  child.kill = signal => {
+    signals.push(signal)
+    if (signal === 'SIGKILL') {
+      setTimeout(() => {
+        exited = true
+        child.signalCode = 'SIGKILL'
+        child.emit('exit', null, 'SIGKILL')
+      }, 25)
+    }
+    return true
+  }
+  const manager = new AgentHarnessManager({
+    cases: [{ id: 'delayed-exit', identity: 'Delayed Exit', class: 'headless' }],
+    outputDir,
+    runner: async (spec, context) => {
+      context.ownChild(child)
+      return { ready: true }
+    }
+  })
+
+  manager.startCase('delayed-exit')
+  await manager.waitForIdle()
+
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'])
+  assert.equal(exited, true)
+  assert.equal(manager.getStatus('delayed-exit').state, 'passed')
+})
+
+test('fails cleanup when an owned child remains alive after SIGKILL', async (t) => {
+  const outputDir = await makeOutputDir()
+  t.after(() => fs.rm(outputDir, { recursive: true, force: true }))
+
+  const child = new EventEmitter()
+  child.exitCode = null
+  child.signalCode = null
+  const signals = []
+  child.kill = signal => {
+    signals.push(signal)
+    return false
+  }
+  const manager = new AgentHarnessManager({
+    cases: [{ id: 'surviving-child', identity: 'Surviving Child', class: 'headless' }],
+    outputDir,
+    runner: async (spec, context) => {
+      context.ownChild(child)
+      return { ready: true }
+    }
+  })
+
+  manager.startCase('surviving-child')
+  await manager.waitForIdle()
+
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'])
+  assert.equal(manager.getStatus('surviving-child').state, 'failed')
+  assert.match(manager.getResult('surviving-child').logs.at(-1).fields.errors[0].message, /did not exit after SIGKILL/)
+})
+
 test('keeps a failed attempt finalizing until cleanup and persistence, then retries into isolated output', async (t) => {
   const outputDir = await makeOutputDir()
   t.after(() => fs.rm(outputDir, { recursive: true, force: true }))

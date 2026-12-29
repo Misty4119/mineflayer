@@ -163,32 +163,56 @@ class ResourceScope {
   }
 }
 
+const CHILD_STOP_TIMEOUT_MS = 500
+const CHILD_FORCE_EXIT_TIMEOUT_MS = 1000
+
 function stopChild (child) {
   if (!child || typeof child.kill !== 'function' || child.exitCode != null || child.signalCode != null) return Promise.resolve()
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     let finished = false
-    const finish = () => {
+    const timers = { stop: null, forceExit: null }
+    let lastError
+    const hasExited = () => child.exitCode != null || child.signalCode != null
+    const finish = (error) => {
       if (finished) return
       finished = true
-      clearTimeout(forceTimer)
+      clearTimeout(timers.stop)
+      clearTimeout(timers.forceExit)
       child.removeListener('exit', onExit)
-      child.removeListener('error', onExit)
-      resolve()
+      child.removeListener('close', onExit)
+      child.removeListener('error', onError)
+      if (error) reject(error)
+      else resolve()
     }
     const onExit = () => finish()
+    const onError = error => { lastError ??= error }
     child.once('exit', onExit)
-    child.once('error', onExit)
-    const forceTimer = setTimeout(() => {
-      try {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
-      } catch {}
-      finish()
-    }, 500)
+    child.once('close', onExit)
+    child.on('error', onError)
+    if (hasExited()) return finish()
     try {
       child.kill('SIGTERM')
-    } catch {
-      finish()
+    } catch (error) {
+      lastError = error
     }
+    if (hasExited()) return finish()
+    timers.stop = setTimeout(() => {
+      if (hasExited()) return finish()
+      try {
+        child.kill('SIGKILL')
+      } catch (error) {
+        lastError ??= error
+      }
+      if (hasExited()) return finish()
+      timers.forceExit = setTimeout(() => {
+        if (hasExited()) return finish()
+        const detail = lastError?.message ? `: ${lastError.message}` : ''
+        const error = new Error(`Owned child did not exit after SIGKILL within ${CHILD_FORCE_EXIT_TIMEOUT_MS} ms${detail}`)
+        error.code = 'ERR_OWNED_CHILD_EXIT_UNCONFIRMED'
+        if (lastError) error.cause = lastError
+        finish(error)
+      }, CHILD_FORCE_EXIT_TIMEOUT_MS)
+    }, CHILD_STOP_TIMEOUT_MS)
   })
 }
 
