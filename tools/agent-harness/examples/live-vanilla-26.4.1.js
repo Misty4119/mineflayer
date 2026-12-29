@@ -648,6 +648,23 @@ async function runInventoryCraftCase (spec, context, server, shared) {
     handoffDiagnostics.receiver.inventoryAfter = inventoryCount(bot, 'bread')
     handoffDiagnostics.receiver.positionAfterApproach = positionSnapshot(bot.entity?.position)
     handoffDiagnostics.item.latestObserverPosition = currentObservedItemPosition(shared, itemObserver)
+    if (error.message.includes('bread pickup by the approaching receiver')) {
+      const commands = [
+        'execute as HarnessCrafter at @s run data get entity @e[type=minecraft:item,sort=nearest,limit=1]',
+        'data get entity HarnessCrafter Pos',
+        'data get entity HarnessCrafter Inventory'
+      ]
+      const serverDiagnostics = { requestedAt: new Date().toISOString(), commands, errors: [] }
+      for (const command of commands) {
+        try {
+          server.sendCommand(command)
+        } catch (diagnosticError) {
+          serverDiagnostics.errors.push({ command, message: diagnosticError.message })
+        }
+      }
+      await delay(250, signal)
+      handoffDiagnostics.serverDiagnostics = serverDiagnostics
+    }
     context.emitEvent('same-scene-item-pickup-diagnostics', handoffDiagnostics)
     context.log('error', 'same-scene item pickup failed', handoffDiagnostics)
     throw error
