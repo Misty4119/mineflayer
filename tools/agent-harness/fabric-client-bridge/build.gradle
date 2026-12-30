@@ -1,0 +1,128 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'maven-publish'
+}
+
+repositories {
+	// Add repositories to retrieve artifacts from in here.
+	// You should only use this when depending on other mods because
+	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
+	// See https://docs.gradle.org/current/userguide/declaring_repositories.html
+	// for more information about repositories.
+}
+
+loom {
+	splitEnvironmentSourceSets()
+
+	mods {
+		"mineflayer_client_bridge" {
+			sourceSet sourceSets.main
+			sourceSet sourceSets.client
+		}
+	}
+}
+
+dependencies {
+	// To change the versions see the gradle.properties file
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+}
+
+processResources {
+	def version = project.version
+	inputs.property "version", version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+}
+
+def packagedBridgeJar = tasks.named("jar").flatMap { it.archiveFile }
+
+tasks.register("verifyBridgeModDependencies") {
+	dependsOn "jar"
+	inputs.file(packagedBridgeJar)
+
+	doLast {
+		def packagedJar = inputs.files.singleFile
+		def zip = new java.util.zip.ZipFile(packagedJar)
+		try {
+			def metadataEntry = zip.getEntry("fabric.mod.json")
+			if (metadataEntry == null) {
+				throw new GradleException("Packaged bridge jar has no fabric.mod.json")
+			}
+			def metadata = new groovy.json.JsonSlurper().parse(zip.getInputStream(metadataEntry))
+			def requiredDependencyKeys = ["fabricloader", "minecraft", "java"] as Set
+			def actualDependencyKeys = metadata.depends?.keySet()?.collect { it.toString() } as Set
+			if (actualDependencyKeys != requiredDependencyKeys) {
+				throw new GradleException("Bridge mod dependency keys differ from Fabric Loader plus Minecraft and Java: " + actualDependencyKeys)
+			}
+            def mixinConfigPath = "mineflayer_client_bridge.client.mixins.json"
+            def clientMixinDeclared = metadata.mixins?.any { mixin ->
+				mixin instanceof Map && mixin.config == mixinConfigPath && mixin.environment == "client"
+			}
+			if (!clientMixinDeclared || zip.getEntry(mixinConfigPath) == null) {
+				throw new GradleException("Bridge client lifecycle mixin must be registered and packaged")
+			}
+            def mixinConfig = new groovy.json.JsonSlurper().parse(zip.getInputStream(zip.getEntry(mixinConfigPath)))
+            def requiredClientMixins = ["MinecraftClientLifecycleMixin", "WindowBackgroundModeMixin", "GameRendererFrameCaptureMixin"] as Set
+            def actualClientMixins = mixinConfig.client?.collect { it.toString() } as Set
+            if (!requiredClientMixins.every { actualClientMixins.contains(it) }) {
+                throw new GradleException("Bridge is missing required background-rendering mixins: " + (requiredClientMixins - actualClientMixins))
+            }
+			def bundledFabricApiClass = zip.entries().find { entry ->
+				!entry.directory && entry.name.startsWith("net/fabricmc/fabric/api/")
+			}
+			if (bundledFabricApiClass != null) {
+				throw new GradleException("Bridge jar unexpectedly bundles Fabric API classes")
+			}
+		} finally {
+			zip.close()
+		}
+	}
+}
+
+tasks.named("check") {
+	dependsOn tasks.named("verifyBridgeModDependencies")
+}
+
+java {
+	// Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
+	// if it is present.
+	// If you remove this line, sources will not be generated.
+	withSourcesJar()
+
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+jar {
+	def projectName = project.name
+	inputs.property "projectName", projectName
+
+	from("LICENSE") {
+		rename { "${it}_$projectName"}
+	}
+}
+
+// configure the maven publication
+publishing {
+	publications {
+		create("mavenJava", MavenPublication) {
+			from components.java
+		}
+	}
+
+	// See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
+	repositories {
+		// Add repositories to publish to here.
+		// Notice: This block does NOT have the same function as the block in the top level.
+		// The repositories here will be used for publishing your artifact, not for
+		// retrieving dependencies.
+	}
+}

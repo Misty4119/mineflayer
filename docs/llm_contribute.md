@@ -69,7 +69,8 @@ const timeTests = [
 
 ### Basic Test Execution
 ```bash
-npm run mocha_test -- -g "mineflayer_external 1.20.4v.*time"
+# Offline internal suite; does not start a Vanilla server
+npm test
 ```
 
 ### Current protocol checks
@@ -89,14 +90,13 @@ npm run mocha_test -- test/minecraft263Test.js test/minecraft263IntegrationTest.
 # Focused protocol 778/779 and entity-action compatibility tests
 npm run mocha_test -- test/minecraft264IntegrationTest.js test/gameplay26Test.js test/entityActionCompatibilityTest.js
 
+# Offline Vanilla external tests require MC_TEST_VERSIONS and the matching local server JAR.
+# The guard accepts only 1.8.8, 26.3, 26.4, and 26.4.1, and rejects invalid input before download/start.
 # Offline Vanilla 26.3 integration suite (requires the matching local server)
-npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.3v'
+MC_TEST_VERSIONS=26.3 npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.3v'
 
 # Offline Vanilla 26.4.1 integration suite (requires the matching local server)
-npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.4.1v'
-
-# Protocol 776 inventory regression
-npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.2v.*playerInventory'
+MC_TEST_VERSIONS=26.4.1 npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.4.1v'
 ```
 
 Offline server results do not establish Microsoft online-authentication, proxy, or third-party-server compatibility. For a cross-repository run, first read `CONTEXT.md` and record the exact sibling repository SHAs and `vendor/minecraft-data` provenance.

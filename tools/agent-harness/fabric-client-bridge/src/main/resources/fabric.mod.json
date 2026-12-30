@@ -1,0 +1,29 @@
+{
+	"schemaVersion": 1,
+	"id": "mineflayer_client_bridge",
+	"version": "${version}",
+	"name": "Mineflayer Client Bridge",
+	"description": "Bounded loopback control and screenshot bridge for isolated QA clients.",
+	"authors": ["PrismarineJS"],
+	"contact": {
+		"sources": "https://github.com/PrismarineJS/mineflayer"
+	},
+	"license": "CC0-1.0",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"org.prismarinejs.mineflayer.clientbridge.ClientBridgeMod"
+		]
+	},
+	"mixins": [
+		{
+			"config": "mineflayer_client_bridge.client.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "=26.4.1",
+		"java": ">=25"
+	}
+}

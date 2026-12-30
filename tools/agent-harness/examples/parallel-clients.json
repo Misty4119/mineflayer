@@ -1,0 +1,50 @@
+{
+  "runner": "./mineflayer-case.js",
+  "outputDir": "./agent-harness-output",
+  "timeoutMs": 60000,
+  "limits": {
+    "headless": 3,
+    "rendered": 1
+  },
+  "cases": [
+    {
+      "id": "builder-west",
+      "identity": "Builder West",
+      "class": "headless",
+      "input": {
+        "botOptions": {
+          "host": "127.0.0.1",
+          "port": 25565,
+          "username": "agent_builder_a",
+          "auth": "offline"
+        }
+      }
+    },
+    {
+      "id": "builder-east",
+      "identity": "Builder East",
+      "class": "headless",
+      "input": {
+        "botOptions": {
+          "host": "127.0.0.1",
+          "port": 25565,
+          "username": "agent_builder_b",
+          "auth": "offline"
+        }
+      }
+    },
+    {
+      "id": "scout-north",
+      "identity": "Scout North",
+      "class": "headless",
+      "input": {
+        "botOptions": {
+          "host": "127.0.0.1",
+          "port": 25565,
+          "username": "agent_scout",
+          "auth": "offline"
+        }
+      }
+    }
+  ]
+}

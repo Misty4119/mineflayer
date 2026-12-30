@@ -1,0 +1,26 @@
+{
+  "outputRoot": "agent-harness-runtime/rendered-clients",
+  "bridgeJarPath": "tools/agent-harness/fabric-client-bridge/build/libs/mineflayer-client-bridge-0.1.0-rc1.jar",
+  "resolution": {
+    "width": 1280,
+    "height": 720
+  },
+  "timeoutMs": 120000,
+  "bridgeReadyTimeoutMs": 90000,
+  "requestTimeoutMs": 5000,
+  "pollIntervalMs": 100,
+  "hoverStableMs": 900,
+  "retryCount": 1,
+  "capacityWaitMs": 10000,
+  "capacityPollMs": 500,
+  "renderedVramPerClientBytes": 1610612736,
+  "renderedVramReserveBytes": 1073741824,
+  "serverProperties": {
+    "require-resource-pack": false
+  },
+  "comparison": {
+    "pixelTolerance": 3,
+    "minChangedPixelRatio": 0.001,
+    "maxChangedPixelRatio": 1
+  }
+}
