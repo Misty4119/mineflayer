@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { assertSubmodulesInitialized } = require('./portableBundleSubmodules')
+const { synchronizePortableLockVersion } = require('./portableBundleLock')
 
 const repoRoot = path.resolve(__dirname, '..')
 const rc2Root = path.resolve(repoRoot, '..', '..')
@@ -246,6 +247,7 @@ for (const [name, item] of packed) portablePackage.dependencies[name] = `file:..
 fs.writeFileSync(path.join(projectDir, 'package.json'), `${JSON.stringify(portablePackage, null, 2)}\n`)
 
 const portableLock = JSON.parse(JSON.stringify(sourceLock))
+synchronizePortableLockVersion(portablePackage, portableLock)
 for (const [name, item] of packed) {
   const expected = `file:../packages/${item.file}`
   portableLock.packages[''].dependencies[name] = expected
@@ -299,7 +301,7 @@ const manifest = {
 }
 fs.writeFileSync(path.join(outputRoot, 'bundle-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
 const readme = [
-  '# Mineflayer Minecraft 26.4.1 portable RC bundle',
+  '# Mineflayer Minecraft 26.4.1 portable release bundle',
   '',
   `This bundle contains Mineflayer ${sourcePackage.version} and ${packed.size} local dependency tarballs. Each tarball and the package lock are SHA-256 recorded in bundle-manifest.json.`,
   'The built Fabric client bridge JAR is included at `project/tools/agent-harness/fabric-client-bridge/build/libs/mineflayer-client-bridge-0.1.0-rc1.jar`; its SHA-256, byte size, CC0-1.0 license, source commit, and dirty-source flag are recorded in the manifest.',

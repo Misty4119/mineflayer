@@ -58,8 +58,9 @@ This file is the canonical README. The root README.md is ignored and generated f
 - [26.2 research and limits](minecraft-26.2-research.md)
 - [26.3 research and limits](minecraft-26.3-research.md)
 - [26.4.1 research and limits](minecraft-26.4-research.md)
+- [26.4.1 release quick start](minecraft-26.4.1-release-4.40.0.md)
 
-This source tree contains compatibility work for Java 26.2 (protocol 776, data version 4903), 26.3 (protocol 777, data version 5023), 26.4 (protocol 778, data version 5136), and 26.4.1 (protocol 779, data version 5141). Java 26.4.1 has local offline Vanilla coverage and limited rendered-client evidence; online authentication and plugin-specific visual behavior require separate validation. See the [research and acceptance record](minecraft-26.4-research.md) for exact evidence and limits. These changes are newer than the published `mineflayer@4.39.0` package, so an ordinary npm install does not reproduce this source-tree implementation. The development topology uses adjacent node-minecraft-protocol, prismarine-chunk, prismarine-item, prismarine-physics, and prismarine-windows checkouts plus vendor/minecraft-data; see CONTEXT.md before attempting a cross-repository run.
+This Fork release declares Mineflayer 4.40.0 and supports Java 26.2 (protocol 776, data version 4903), 26.3 (protocol 777, data version 5023), 26.4 (protocol 778, data version 5136), and 26.4.1 (protocol 779, data version 5141). The GitHub Release includes a portable source bundle with the tested local dependency tarballs; this Fork has not published an npm package. The tested background Fabric scene uses two unfocused non-focusable clients, client-framebuffer screenshots, and isolated synthetic identities. Online Microsoft authentication, minimized windows, every third-party server/plugin, and all visual behavior outside the recorded scenes are not implied. See the [26.4.1 release quick start](minecraft-26.4.1-release-4.40.0.md), [research and acceptance record](minecraft-26.4-research.md), and the dependency topology in CONTEXT.md.
 
 ## Documentation
 

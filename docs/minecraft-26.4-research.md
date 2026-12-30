@@ -12,7 +12,7 @@ Updated: 2026-12-29. This record describes the isolated source-tree upgrade work
 
 Mojang published 26.4.1 as a Java Edition patch release on 2026-12-17. Its protocol and data-version identifiers differ from 26.4, so this work retains release-specific registry, protocol, and server checks. Sources: [Mojang 26.4.1 notes](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-4-1), [Mojang 26.4 notes](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-4), and the [PrismarineJS protocol/data-version map](https://github.com/PrismarineJS/minecraft-data/blob/master/data/pc/common/protocolVersions.json).
 
-The source tree still declares package version `4.39.0`. The work is not published to npm, and an ordinary `npm install mineflayer` does not contain these changes. Supported evidence is limited to the tests described here; online Microsoft authentication and client-rendered visual behavior were not tested.
+The source tree now declares Mineflayer `4.40.0` for the Misty4119 Fork GitHub Release. This is not an npm publication; use the attached portable bundle to install this Fork's locked local dependencies. See `minecraft-26.4.1-release-4.40.0.md` for final release tests and client-rendered evidence. Online Microsoft authentication and visual behavior outside the recorded scenes were not tested.
 
 ## Cross-project changes
 

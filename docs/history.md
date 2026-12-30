@@ -1,3 +1,9 @@
+## 4.40.0
+
+* Add native Minecraft Java 26.4.1 compatibility (protocol 779, data version 5141) across Mineflayer and the required local PrismarineJS dependencies.
+* Include a reproducible portable GitHub Release bundle, locked dependency tarballs, a background rendered-client acceptance harness, and an Agent quick start.
+* Validate the final integrated source with the internal suite, local Vanilla coverage, and two real unfocused 26.4.1-Fabric clients. See `minecraft-26.4.1-release-4.40.0.md` for results and limits.
+* This release is for the Misty4119 Fork. It is a GitHub Release only; no npm package was published.
 ## 4.37.0
 
 ## 4.39.0
