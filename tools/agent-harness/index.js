@@ -1,5 +1,13 @@
 'use strict'
 
-const { AgentHarnessManager } = require('./manager')
+const { AgentHarnessManager, createLocalResourceLimitProvider, recommendConcurrency } = require('./manager')
+const { createRenderedClientSession } = require('./rendered-client-session')
+const { compareRenderedImages } = require('./rendered-image-compare')
 
-module.exports = { AgentHarnessManager }
+module.exports = {
+  AgentHarnessManager,
+  compareRenderedImages,
+  createLocalResourceLimitProvider,
+  createRenderedClientSession,
+  recommendConcurrency
+}

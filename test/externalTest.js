@@ -2,6 +2,7 @@
 
 const assert = require('assert')
 const mineflayer = require('../')
+const { selectServerTestVersions } = require('./common/serverVersionGuard')
 const commonTest = require('./externalTests/plugins/testCommon')
 const mc = require('minecraft-protocol')
 const fs = require('fs')
@@ -11,6 +12,7 @@ const { getPort } = require('./common/util')
 const trace = require('./common/trace')
 const { once } = require('../lib/promise_utils')
 const { cleanupExternalTest, forceKillProcessTree } = require('./common/externalTestCleanup')
+const selectedServerVersions = selectServerTestVersions(mineflayer.testedVersions)
 
 // set this to false if you want to test without starting a server automatically
 const START_THE_SERVER = true
@@ -99,7 +101,7 @@ async function pingUntilReady (port, host, version, attempts = 5) {
   }
 }
 
-for (const supportedVersion of mineflayer.testedVersions) {
+for (const supportedVersion of selectedServerVersions) {
   let PORT = 25565
   const registry = require('prismarine-registry')(supportedVersion)
   const version = registry.version

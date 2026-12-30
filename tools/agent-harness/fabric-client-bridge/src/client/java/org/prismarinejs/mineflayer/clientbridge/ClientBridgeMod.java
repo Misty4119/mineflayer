@@ -2,8 +2,11 @@ package org.prismarinejs.mineflayer.clientbridge;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.protocol.common.ServerboundResourcePackPacket;
 
 import java.nio.file.Path;
+import java.util.Optional;
+import java.util.UUID;
 
 /** Installs the opt-in, loopback-only bridge for an isolated QA client. */
 public final class ClientBridgeMod implements ClientModInitializer {
@@ -47,12 +50,44 @@ public final class ClientBridgeMod implements ClientModInitializer {
         }
     }
 
+    /** Called at the end of each GameRenderer render so screenshots come from a completed new frame. */
+    public static void onRenderComplete(Minecraft client) {
+        ClientBridgeServer bridge = activeBridge;
+        if (bridge != null) {
+            bridge.onRenderComplete(client);
+        }
+    }
+
     /** Called from both Minecraft stop and close paths; bridge shutdown is idempotent. */
     public static void onClientStopping() {
         ClientBridgeServer bridge = activeBridge;
         activeBridge = null;
         if (bridge != null) {
             bridge.close();
+        }
+    }
+
+    /** Records a server pack push only for an explicitly enabled bridge session. */
+    public static void onResourcePackPush(UUID id, boolean required) {
+        ClientBridgeServer bridge = activeBridge;
+        if (bridge != null) {
+            bridge.recordResourcePackPush(id, required);
+        }
+    }
+
+    /** Records a server pack pop request without retaining a URL or pack hash. */
+    public static void onResourcePackPop(Optional<UUID> id) {
+        ClientBridgeServer bridge = activeBridge;
+        if (bridge != null) {
+            bridge.recordResourcePackPop(id.orElse(null));
+        }
+    }
+
+    /** Records the bounded status enum of an outgoing server pack response. */
+    public static void onResourcePackResponse(UUID id, ServerboundResourcePackPacket.Action action) {
+        ClientBridgeServer bridge = activeBridge;
+        if (bridge != null) {
+            bridge.recordResourcePackResponse(id, action.name());
         }
     }
 }

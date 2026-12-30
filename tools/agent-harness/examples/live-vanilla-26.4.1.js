@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
+const fsSync = require('node:fs')
 const { spawn } = require('node:child_process')
 const { createReadStream } = require('node:fs')
 const fs = require('node:fs/promises')
@@ -28,14 +29,72 @@ const {
   summarizeDroppedItemStack,
   confirmsObservedItemPickup
 } = require('./live-vanilla-26.4.1-item-handoff')
+const { RuntimeTelemetry, stopTelemetrySafely } = require('./live-vanilla-26.4.1-telemetry')
 
-const SERVER_DIRECTORY = 'F:\\Mineflayer-Development\\servers\\vanilla-26.4.1'
-const SERVER_JAR = path.join(SERVER_DIRECTORY, 'server-26.4.1.jar')
 const EXPECTED_SERVER_JAR_SHA1 = '20079a472e74225dc17f924ae69eb7710b372f58'
-const REQUIRED_TASK_ROOT = 'F:\\Mineflayer-Development\\rc2'
 const REPOSITORY_ROOT = path.resolve(__dirname, '../../..')
-const TASK_ROOT = path.resolve(REPOSITORY_ROOT, '..', '..')
-const RUNTIME_ROOT = path.join(TASK_ROOT, 'agent-harness-runtime', 'live-vanilla-26.4.1')
+function validatePortableDirectoryPath (value, name) {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value || /[\0\r\n]/.test(value)) {
+    throw new TypeError(`${name} must be an absolute E: or F: directory path`)
+  }
+  if (!path.win32.isAbsolute(value)) throw new TypeError(`${name} must be an absolute E: or F: directory path`)
+  const components = value.split(/[\\/]+/).filter(Boolean)
+  if (components.some(component => component === '.' || component === '..')) {
+    throw new TypeError(`${name} contains an unsafe path component`)
+  }
+  const absolute = path.win32.resolve(value)
+  const drive = path.win32.parse(absolute).root.slice(0, 2).toUpperCase()
+  if (drive !== 'E:' && drive !== 'F:') throw new Error(`${name} must be on E: or F:`)
+  if (path.win32.resolve(path.win32.parse(absolute).root).toLowerCase() === absolute.toLowerCase()) {
+    throw new Error(`${name} cannot be a drive root`)
+  }
+  return absolute
+}
+
+function resolveTaskPaths ({ env = process.env, repositoryRoot = REPOSITORY_ROOT, existsSync = fsSync.existsSync } = {}) {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) throw new TypeError('env must be an object')
+  if (typeof repositoryRoot !== 'string' || repositoryRoot.length === 0) throw new TypeError('repositoryRoot must be a non-empty path')
+  if (typeof existsSync !== 'function') throw new TypeError('existsSync must be a function')
+  const repositoryPath = path.win32.resolve(repositoryRoot)
+  const bundleRoot = path.win32.dirname(repositoryPath)
+  const portableBundle = path.win32.basename(repositoryPath).toLowerCase() === 'project' &&
+    existsSync(path.win32.join(bundleRoot, 'bundle-manifest.json'))
+  const configuredTaskRoot = Object.hasOwn(env, 'MINEFLAYER_AGENT_TASK_ROOT')
+  const sourceKind = configuredTaskRoot ? 'environment' : portableBundle ? 'portable-bundle' : 'source-worktree'
+  const taskRootValue = configuredTaskRoot
+    ? env.MINEFLAYER_AGENT_TASK_ROOT
+    : portableBundle ? bundleRoot : path.win32.resolve(repositoryPath, '..', '..')
+  const taskRoot = validatePortableDirectoryPath(taskRootValue, 'MINEFLAYER_AGENT_TASK_ROOT')
+  const configuredServerDirectory = Object.hasOwn(env, 'MC_SERVER_JAR_DIR')
+  const defaultServerDirectory = sourceKind === 'source-worktree'
+    ? path.win32.resolve(taskRoot, '..', 'servers', 'vanilla-26.4.1')
+    : path.win32.join(taskRoot, 'servers', 'vanilla-26.4.1')
+  const serverDirectory = validatePortableDirectoryPath(
+    configuredServerDirectory ? env.MC_SERVER_JAR_DIR : defaultServerDirectory,
+    'MC_SERVER_JAR_DIR'
+  )
+  return {
+    taskRoot,
+    serverDirectory,
+    serverJar: path.win32.join(serverDirectory, 'server-26.4.1.jar'),
+    runtimeRoot: path.win32.join(taskRoot, 'agent-harness-runtime', 'live-vanilla-26.4.1'),
+    sourceKind
+  }
+}
+
+const PATH_CONFIGURATION = process.platform === 'win32'
+  ? resolveTaskPaths()
+  : {
+      taskRoot: path.resolve(REPOSITORY_ROOT, '..', '..'),
+      serverDirectory: path.resolve(REPOSITORY_ROOT, '..', '..', 'servers', 'vanilla-26.4.1'),
+      serverJar: path.resolve(REPOSITORY_ROOT, '..', '..', 'servers', 'vanilla-26.4.1', 'server-26.4.1.jar'),
+      runtimeRoot: path.resolve(REPOSITORY_ROOT, '..', '..', 'agent-harness-runtime', 'live-vanilla-26.4.1'),
+      sourceKind: 'source-worktree'
+    }
+const SERVER_DIRECTORY = PATH_CONFIGURATION.serverDirectory
+const SERVER_JAR = PATH_CONFIGURATION.serverJar
+const TASK_ROOT = PATH_CONFIGURATION.taskRoot
+const RUNTIME_ROOT = PATH_CONFIGURATION.runtimeRoot
 const RUNS_ROOT = path.join(RUNTIME_ROOT, 'runs')
 const WORLDS_ROOT = path.join(RUNTIME_ROOT, 'worlds')
 const CASE_TIMEOUT_MS = 120000
@@ -194,15 +253,14 @@ async function writeNewFile (directory, filename, contents) {
   await verifyRegularFile(target)
 }
 
-async function verifyTaskRoot () {
-  if (process.platform !== 'win32') throw new Error('This acceptance runner requires the F: task workspace')
-  if (path.resolve(TASK_ROOT).toLowerCase() !== path.resolve(REQUIRED_TASK_ROOT).toLowerCase()) {
-    throw new Error(`Refusing to write outside the required task root: ${TASK_ROOT}`)
-  }
-  await inspectAbsoluteDirectoryPath(REQUIRED_TASK_ROOT)
-  canonicalTaskRoot = await fs.realpath(REQUIRED_TASK_ROOT)
-  if (!samePath(canonicalTaskRoot, REQUIRED_TASK_ROOT)) throw new Error('Canonical task root did not resolve to the required F: task root')
+async function verifyTaskRoot (selectedTaskRoot = TASK_ROOT) {
+  if (process.platform !== 'win32') throw new Error('This acceptance runner requires Windows and an E: or F: task workspace')
+  const taskRoot = validatePortableDirectoryPath(selectedTaskRoot, 'MINEFLAYER_AGENT_TASK_ROOT')
+  await inspectAbsoluteDirectoryPath(taskRoot)
+  canonicalTaskRoot = await fs.realpath(taskRoot)
+  if (!samePath(canonicalTaskRoot, taskRoot)) throw new Error('Canonical task root did not resolve to the selected E:/F: task root')
   await inspectDirectory(canonicalTaskRoot, canonicalTaskRoot)
+  return canonicalTaskRoot
 }
 
 const CASES = [
@@ -668,6 +726,7 @@ async function runEndurancePhase (spec, context, server, shared, startingBot) {
     previousCpuUsage = process.cpuUsage()
     const freeMemoryBytes = os.freemem()
     let javaProcessUsage = null
+    let runtimeTelemetrySample = null
     if (spec.id === 'A-movement-world') {
       javaProcessUsage = await readWindowsProcessTreeUsage(server, signal)
       if (javaProcessUsage.available) {
@@ -679,6 +738,14 @@ async function runEndurancePhase (spec, context, server, shared, startingBot) {
           javaProcessUsage.totalCpuSecondsSincePreviousSample = Math.max(0, javaProcessUsage.totalCpuSeconds - previousJavaCpuSeconds)
         }
         previousJavaCpuSeconds = javaProcessUsage.totalCpuSeconds
+      }
+      if (shared.runtimeTelemetry) {
+        const activeBots = [...shared.bots.values()]
+        runtimeTelemetrySample = await shared.runtimeTelemetry.sample({
+          bot: activeBots,
+          protocolClient: activeBots.map(activeBot => activeBot._client),
+          world: activeBots.map(activeBot => activeBot.world)
+        })
       }
     }
     const sample = {
@@ -693,7 +760,8 @@ async function runEndurancePhase (spec, context, server, shared, startingBot) {
       nodeMemory: memoryUsage,
       nodeCpuSincePreviousSample: cpuUsage,
       hostMemory: { totalBytes: os.totalmem(), freeBytes: freeMemoryBytes },
-      javaProcessUsage
+      javaProcessUsage,
+      runtimeTelemetry: runtimeTelemetrySample
     }
     context.emitEvent('endurance-sample', sample)
     sampleCount++
@@ -1338,32 +1406,36 @@ async function reserveLoopbackPort () {
   return port
 }
 
-async function verifyServerPreconditions () {
-  if (process.platform !== 'win32') throw new Error('This acceptance runner requires the exact Windows server path F:\\Mineflayer-Development\\servers\\vanilla-26.4.1')
-  const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(SERVER_DIRECTORY)
-  if (!samePath(canonicalServerDirectory, SERVER_DIRECTORY)) throw new Error('Vanilla server directory resolves through an unexpected path')
-  const jar = await hashRegularFileSha1(SERVER_JAR, canonicalServerDirectory).catch(error => {
+async function verifyServerPreconditions (selectedServerDirectory = SERVER_DIRECTORY) {
+  if (process.platform !== 'win32') throw new Error('This acceptance runner requires Windows and a Vanilla server directory on E: or F:')
+  const serverDirectory = validatePortableDirectoryPath(selectedServerDirectory, 'MC_SERVER_JAR_DIR')
+  const serverJar = path.join(serverDirectory, 'server-26.4.1.jar')
+  const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(serverDirectory)
+  if (!samePath(canonicalServerDirectory, serverDirectory)) throw new Error('Vanilla server directory resolves through an unexpected path')
+  const jar = await hashRegularFileSha1(serverJar, canonicalServerDirectory).catch(error => {
     if (error.code === 'ENOENT') return null
     throw error
   })
-  if (!jar) throw new Error(`Exact Vanilla 26.4.1 jar is missing: ${SERVER_JAR}`)
+  if (!jar) throw new Error(`Exact Vanilla 26.4.1 jar is missing: ${serverJar}`)
   if (jar.sha1 !== EXPECTED_SERVER_JAR_SHA1) {
     throw new Error(`Vanilla 26.4.1 jar SHA-1 mismatch: expected ${EXPECTED_SERVER_JAR_SHA1}, got ${jar.sha1}`)
   }
-  const sourceEulaPath = path.join(SERVER_DIRECTORY, 'eula.txt')
+  const sourceEulaPath = path.join(serverDirectory, 'eula.txt')
   await inspectRegularFile(sourceEulaPath, canonicalServerDirectory)
   const authorizedEula = await fs.readFile(sourceEulaPath, 'utf8')
   await inspectRegularFile(sourceEulaPath, canonicalServerDirectory)
   if (!/^\s*eula\s*=\s*true\s*$/mi.test(authorizedEula)) {
     throw new Error(`Refusing to start: existing EULA authorization is missing from ${sourceEulaPath}`)
   }
-  return { jarSizeBytes: jar.stat.size, jarSha1: jar.sha1, authorizedEula }
+  return { serverDirectory, serverJar, jarSizeBytes: jar.stat.size, jarSha1: jar.sha1, authorizedEula }
 }
 
-async function verifyServerJar (expectedSize, expectedSha1) {
-  const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(SERVER_DIRECTORY)
-  if (!samePath(canonicalServerDirectory, SERVER_DIRECTORY)) throw new Error('Vanilla server directory resolves through an unexpected path')
-  const jar = await hashRegularFileSha1(SERVER_JAR, canonicalServerDirectory)
+async function verifyServerJar (expectedSize, expectedSha1, selectedServerDirectory = SERVER_DIRECTORY) {
+  const serverDirectory = validatePortableDirectoryPath(selectedServerDirectory, 'MC_SERVER_JAR_DIR')
+  const serverJar = path.join(serverDirectory, 'server-26.4.1.jar')
+  const canonicalServerDirectory = await inspectAbsoluteDirectoryPath(serverDirectory)
+  if (!samePath(canonicalServerDirectory, serverDirectory)) throw new Error('Vanilla server directory resolves through an unexpected path')
+  const jar = await hashRegularFileSha1(serverJar, canonicalServerDirectory)
   if (jar.stat.size !== expectedSize) throw new Error('Vanilla server jar changed after preflight')
   if (jar.sha1 !== expectedSha1 || jar.sha1 !== EXPECTED_SERVER_JAR_SHA1) {
     throw new Error(`Vanilla server jar SHA-1 mismatch immediately before spawn: expected ${EXPECTED_SERVER_JAR_SHA1}, got ${jar.sha1}`)
@@ -1840,8 +1912,28 @@ async function cleanupExitedServerTree (server) {
   }
 }
 
-function launchServer (port, serverWorldDirectory, javaTempDirectory) {
-  const child = spawn('java', [`-Djava.io.tmpdir=${javaTempDirectory}`, '-Xms512M', '-Xmx1536M', '-jar', SERVER_JAR, 'nogui'], {
+function buildServerJvmArgs (javaTempDirectory, options = {}, serverJar = SERVER_JAR) {
+  if (typeof javaTempDirectory !== 'string' || javaTempDirectory.trim() === '') throw new TypeError('javaTempDirectory is required')
+  if (!options || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('server JVM options must be an object')
+  if (typeof serverJar !== 'string' || serverJar.trim() === '') throw new TypeError('serverJar must be a non-empty path')
+  for (const key of Object.keys(options)) {
+    if (key !== 'enableDebugServerPackCommand') throw new Error(`unknown server JVM option: ${key}`)
+  }
+  const enableDebugServerPackCommand = options.enableDebugServerPackCommand ?? false
+  if (typeof enableDebugServerPackCommand !== 'boolean') throw new TypeError('enableDebugServerPackCommand must be a boolean')
+  return [
+    `-Djava.io.tmpdir=${javaTempDirectory}`,
+    ...(enableDebugServerPackCommand ? ['-DMC_DEBUG_ENABLED=true', '-DMC_DEBUG_DEV_COMMANDS=true'] : []),
+    '-Xms512M',
+    '-Xmx1536M',
+    '-jar',
+    serverJar,
+    'nogui'
+  ]
+}
+
+function launchServer (port, serverWorldDirectory, javaTempDirectory, options = {}, serverJar = SERVER_JAR) {
+  const child = spawn('java', buildServerJvmArgs(javaTempDirectory, options, serverJar), {
     cwd: serverWorldDirectory,
     windowsHide: true,
     env: {
@@ -2245,8 +2337,12 @@ async function main (argv = process.argv.slice(2)) {
   let jarSizeBytesAtPreflight = null
   let jarSha1AtPreflight = null
   let jarSha1BeforeLaunch = null
+  let serverDirectory = SERVER_DIRECTORY
+  let serverJar = SERVER_JAR
   let results = []
   let runError = null
+  let runtimeTelemetry = null
+  let runtimeTelemetryReport = null
   let serverCleanup = { stopped: false, reason: 'not-started' }
   let worldCleanup = { removed: false, reason: 'not-created' }
   let javaTempCleanup = { removed: false, reason: 'not-created' }
@@ -2265,7 +2361,10 @@ async function main (argv = process.argv.slice(2)) {
 
   try {
     await verifyTaskRoot()
-    const { jarSizeBytes, jarSha1, authorizedEula } = await verifyServerPreconditions()
+    const preconditions = await verifyServerPreconditions()
+    serverDirectory = preconditions.serverDirectory
+    serverJar = preconditions.serverJar
+    const { jarSizeBytes, jarSha1, authorizedEula } = preconditions
     if (shared.abortController.signal.aborted) throw abortError(shared.abortController.signal)
     jarSizeBytesAtPreflight = jarSizeBytes
     jarSha1AtPreflight = jarSha1
@@ -2288,11 +2387,15 @@ async function main (argv = process.argv.slice(2)) {
     await writeNewFile(serverWorldDirectory, 'server.properties', serverProperties(port))
     await verifyCurrentRunDirectories()
     await ensureSafeDirectory(serverWorldDirectory)
-    const verifiedJar = await verifyServerJar(jarSizeBytesAtPreflight, jarSha1AtPreflight)
+    const verifiedJar = await verifyServerJar(jarSizeBytesAtPreflight, jarSha1AtPreflight, serverDirectory)
     jarSha1BeforeLaunch = verifiedJar.sha1
-    server = launchServer(port, serverWorldDirectory, JAVA_TEMP_DIRECTORY)
+    server = launchServer(port, serverWorldDirectory, JAVA_TEMP_DIRECTORY, {}, serverJar)
     await startServer(server, shared.abortController.signal)
     process.stdout.write(`Vanilla 26.4.1 ready on 127.0.0.1:${port}; world is disposable.\n`)
+    if (enduranceDurationMs > 0) {
+      runtimeTelemetry = new RuntimeTelemetry({ taskRoot: TASK_ROOT })
+      shared.runtimeTelemetry = runtimeTelemetry
+    }
 
     manager = new AgentHarnessManager({
       cases: CASES.map(spec => ({ ...spec, timeoutMs: CASE_TIMEOUT_MS + enduranceDurationMs + 120000 })),
@@ -2325,6 +2428,14 @@ async function main (argv = process.argv.slice(2)) {
         runError ||= { name: 'CleanupError', message: cleanupError.message }
         return manager.getResults()
       })
+    }
+    if (runtimeTelemetry) {
+      const telemetryStop = stopTelemetrySafely(runtimeTelemetry, () => { shared.runtimeTelemetry = null })
+      runtimeTelemetryReport = telemetryStop.report
+      if (telemetryStop.stopError) {
+        if (runError) runError.telemetryStopError = telemetryStop.stopError
+        else runError = { name: 'TelemetryStopError', message: 'Runtime telemetry shutdown failed', telemetryStopError: telemetryStop.stopError }
+      }
     }
     try {
       serverCleanup = await stopServer(server)
@@ -2373,8 +2484,8 @@ async function main (argv = process.argv.slice(2)) {
     version: '26.4.1',
     authMode: 'offline',
     server: {
-      sourceDirectory: SERVER_DIRECTORY,
-      jar: SERVER_JAR,
+      sourceDirectory: serverDirectory,
+      jar: serverJar,
       expectedJarSha1: EXPECTED_SERVER_JAR_SHA1,
       jarSha1AtPreflight,
       jarSha1BeforeLaunch,
@@ -2412,11 +2523,13 @@ async function main (argv = process.argv.slice(2)) {
     reconnect: shared.reconnect,
     itemObserver: shared.itemObserver,
     itemHandoff: shared.itemHandoffDiagnostics,
+    runtimeTelemetry: runtimeTelemetryReport,
     visualEvidence: {
       class: 'headless',
       renderedScreenshot: false,
       hudMethod: 'Mineflayer packet and scoreboard state observation',
-      gpuMetricsCollected: false
+      gpuMetricsCollected: (runtimeTelemetryReport?.gpuAvailableSamples ?? 0) > 0,
+      gpuMetricsScope: (runtimeTelemetryReport?.gpuAvailableSamples ?? 0) > 0 ? 'system-wide; not attributable to a client' : 'unavailable'
     },
     processMetrics: {
       nodeStart: nodeMetricsStarted,
@@ -2474,4 +2587,30 @@ if (require.main === module) {
   })
 }
 
-module.exports = { collectServerDiagnostics, main, queryServerDiagnostic, parseEnduranceDurationMs, readWindowsProcessTreeUsage }
+module.exports = {
+  EXPECTED_SERVER_JAR_SHA1,
+  REPOSITORY_ROOT,
+  SERVER_DIRECTORY,
+  SERVER_JAR,
+  TASK_ROOT,
+  RUNTIME_ROOT,
+  resolveTaskPaths,
+  validatePortableDirectoryPath,
+  collectServerDiagnostics,
+  ensureSafeDirectory,
+  launchServer,
+  main,
+  removeOwnedDirectory,
+  reserveLoopbackPort,
+  queryServerDiagnostic,
+  parseEnduranceDurationMs,
+  readWindowsProcessTreeUsage,
+  serverProperties,
+  buildServerJvmArgs,
+  startServer,
+  stopServer,
+  verifyServerJar,
+  verifyServerPreconditions,
+  verifyTaskRoot,
+  writeNewFile
+}

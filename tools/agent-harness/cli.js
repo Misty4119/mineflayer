@@ -3,7 +3,9 @@
 const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { AgentHarnessManager } = require('./manager')
+const { AgentHarnessManager, createLocalResourceLimitProvider } = require('./manager')
+
+const RESOURCE_AWARE_KEYS = new Set(['enabled', 'checkIntervalMs', 'maxHeadless', 'maxRendered'])
 
 function parseArgs (args) {
   const options = { configPath: null, caseId: null, failed: false, help: false }
@@ -52,6 +54,31 @@ function resolveRunner (runnerPath, configDir) {
   return runner
 }
 
+function boundedPositiveInteger (value, name, fallback, maximum) {
+  if (value === undefined) return fallback
+  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
+    throw new TypeError(`${name} must be a positive integer no greater than ${maximum}`)
+  }
+  return value
+}
+
+function resolveResourceAware (value, outputDir) {
+  if (value === undefined) return null
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('resourceAware must be a JSON object')
+  for (const key of Object.keys(value)) {
+    if (!RESOURCE_AWARE_KEYS.has(key)) throw new TypeError('resourceAware contains unsupported options')
+  }
+  if (typeof value.enabled !== 'boolean') throw new TypeError('resourceAware.enabled must be a boolean')
+  const checkIntervalMs = boundedPositiveInteger(value.checkIntervalMs, 'resourceAware.checkIntervalMs', 5000, 60000)
+  const maxHeadless = boundedPositiveInteger(value.maxHeadless, 'resourceAware.maxHeadless', 4, 32)
+  const maxRendered = boundedPositiveInteger(value.maxRendered, 'resourceAware.maxRendered', 2, 8)
+  if (!value.enabled) return null
+  return {
+    checkIntervalMs,
+    resourceLimitProvider: createLocalResourceLimitProvider({ outputDir, policy: { maxHeadless, maxRendered } })
+  }
+}
+
 function writeAtomic (filePath, contents) {
   const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`
   return fs.writeFile(tempPath, contents, { encoding: 'utf8', flag: 'wx' })
@@ -83,6 +110,7 @@ async function runCli (args = process.argv.slice(2)) {
   const resultsFile = config.resultsFile
     ? path.resolve(configDir, config.resultsFile)
     : path.join(outputDir, 'results.json')
+  const resourceAware = resolveResourceAware(config.resourceAware, outputDir)
   const previous = await readJson(resultsFile, true)
   const previousResults = Array.isArray(previous && previous.results) ? previous.results : []
   const initialAttempts = {}
@@ -97,7 +125,9 @@ async function runCli (args = process.argv.slice(2)) {
     timeoutMs: config.timeoutMs,
     secretKeys: config.secretKeys,
     maxCaptureEntries: config.maxCaptureEntries,
-    initialAttempts
+    initialAttempts,
+    resourceLimitProvider: resourceAware?.resourceLimitProvider,
+    resourceCheckIntervalMs: resourceAware?.checkIntervalMs
   })
 
   const configuredIds = new Set(config.cases.map(spec => spec.id))
@@ -160,6 +190,10 @@ async function runCli (args = process.argv.slice(2)) {
       state: result.state,
       attempt: result.attempt,
       outputDir: result.outputDir,
+      resourceAdmissionCount: result.resourceAdmissions.length,
+      resourceWaitCount: result.resourceWaitCount,
+      resourceProviderFailures: result.resourceProviderFailures,
+      resourceStatus: result.resourceStatus,
       error: result.error
     }))
   }
@@ -178,4 +212,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { parseArgs, runCli }
+module.exports = { parseArgs, resolveResourceAware, runCli }

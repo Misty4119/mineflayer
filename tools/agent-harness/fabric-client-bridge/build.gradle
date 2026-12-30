@@ -62,13 +62,19 @@ tasks.register("verifyBridgeModDependencies") {
 			if (actualDependencyKeys != requiredDependencyKeys) {
 				throw new GradleException("Bridge mod dependency keys differ from Fabric Loader plus Minecraft and Java: " + actualDependencyKeys)
 			}
-			def mixinConfigPath = "mineflayer_client_bridge.client.mixins.json"
-			def clientMixinDeclared = metadata.mixins?.any { mixin ->
+            def mixinConfigPath = "mineflayer_client_bridge.client.mixins.json"
+            def clientMixinDeclared = metadata.mixins?.any { mixin ->
 				mixin instanceof Map && mixin.config == mixinConfigPath && mixin.environment == "client"
 			}
 			if (!clientMixinDeclared || zip.getEntry(mixinConfigPath) == null) {
 				throw new GradleException("Bridge client lifecycle mixin must be registered and packaged")
 			}
+            def mixinConfig = new groovy.json.JsonSlurper().parse(zip.getInputStream(zip.getEntry(mixinConfigPath)))
+            def requiredClientMixins = ["MinecraftClientLifecycleMixin", "WindowBackgroundModeMixin", "GameRendererFrameCaptureMixin"] as Set
+            def actualClientMixins = mixinConfig.client?.collect { it.toString() } as Set
+            if (!requiredClientMixins.every { actualClientMixins.contains(it) }) {
+                throw new GradleException("Bridge is missing required background-rendering mixins: " + (requiredClientMixins - actualClientMixins))
+            }
 			def bundledFabricApiClass = zip.entries().find { entry ->
 				!entry.directory && entry.name.startsWith("net/fabricmc/fabric/api/")
 			}

@@ -4,6 +4,9 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 
+const CLIENT_BRIDGE_PATH = 'project/tools/agent-harness/fabric-client-bridge/build/libs/mineflayer-client-bridge-0.1.0-rc1.jar'
+const CLIENT_BRIDGE_LICENSE_PATH = 'project/tools/agent-harness/fabric-client-bridge/LICENSE'
+
 function inside (root, target) {
   const relative = path.relative(root, target)
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
@@ -50,17 +53,25 @@ const privateDirectoryNames = new Set([
   'world',
   'worlds'
 ])
+const sourceTreeDirectoryNames = new Set(['examples', 'lib', 'src', 'test', 'tests'])
 
 function privatePathReason (relative, isDirectory) {
   const parts = relative.split(/[\\/]+/).filter(Boolean)
   const fileName = (parts[parts.length - 1] || '').toLowerCase()
+  for (let index = 2; index < parts.length; index++) {
+    if (parts[index - 2].toLowerCase() === 'agent-harness' && parts[index - 1].toLowerCase() === 'test' && parts[index].toLowerCase().startsWith('.rendered-client-session-test-')) {
+      return 'generated rendered-client test workspace'
+    }
+  }
   for (let index = 0; index < parts.length; index++) {
     const part = parts[index]
     const name = part.toLowerCase()
     const partIsDirectory = index < parts.length - 1 || isDirectory
-    if (privateDirectoryNames.has(name)) return 'private data directory'
-    if (partIsDirectory && /^(?:servers?(?:$|[-_. ])|world(?:$|[-_. ])|minecraft[-_. ]?server(?:$|[-_. ]))/.test(name)) return 'server data directory'
-    if (/^\.env(?:\..*)?$/.test(name) || name === '.npmrc') return 'credentials or local configuration file'
+    const isSourceCodePath = parts.slice(0, index).some(parent => sourceTreeDirectoryNames.has(parent.toLowerCase()))
+    const isSourceServerOrWorld = isSourceCodePath && ['server', 'servers', 'world', 'worlds'].includes(name)
+    if (privateDirectoryNames.has(name) && !isSourceServerOrWorld) return 'private data directory'
+    if (partIsDirectory && !isSourceServerOrWorld && /^(?:servers?(?:$|[-. ])|world(?:$|[-. ])|minecraft[-. ]?server(?:$|[-. ])|server_\d)/.test(name)) return 'server data directory'
+    if (/^\.env(?:\..*)?$/.test(name) || name === '.npmrc' || name === 'eula.txt') return 'credentials or local configuration file'
     if (/^(?:credentials?|secrets?|tokens?|sessions?)(?:\..*)?$/.test(name) || /^(?:auth(?:entication)?|accounts?|profiles?)\.(?:json|ya?ml|dat)$/.test(name) || /^(?:server\.properties|launcher_profiles\.json|usercache\.json)$/.test(name) || /(?:credential|secret|token|auth[-_. ]?cache)/.test(name)) return 'credentials or authentication cache'
   }
   if (!isDirectory && /\.(?:log(?:\..*)?|pcap(?:ng)?(?:\..*)?|har(?:\..*)?|capture)$/i.test(fileName)) return 'private log or capture file'
@@ -115,6 +126,58 @@ function verifyBundle (bundleRoot) {
     const hasLocalSelfLink = Object.entries(directDependencies).some(([name, spec]) => name === packageJson.name && (spec === '.' || spec === './' || spec === 'file:' || spec === 'file:.' || spec === 'file:./'))
     if (hasLocalSelfLink && !selfLink) fail(`self-link lock entry is missing for ${packageJson.name}`)
     if (selfLink && !sameDependencyMap(selfLink.dependencies, packageJson.dependencies)) fail(`self-link package ${packageJson.name} dependencies do not match package.json`)
+
+    const clientBridge = manifest.clientBridge
+    if (!clientBridge || typeof clientBridge !== 'object') {
+      fail('client bridge artifact manifest is missing')
+    } else {
+      if (clientBridge.path !== CLIENT_BRIDGE_PATH) fail(`client bridge artifact path must be ${CLIENT_BRIDGE_PATH}`)
+      if (clientBridge.license !== 'CC0-1.0') fail('client bridge license must be recorded as CC0-1.0')
+      if (clientBridge.licenseFile !== CLIENT_BRIDGE_LICENSE_PATH) fail(`client bridge license file must be ${CLIENT_BRIDGE_LICENSE_PATH}`)
+      if (typeof clientBridge.sourceCommit !== 'string' || !/^[a-f0-9]{40}$/i.test(clientBridge.sourceCommit)) fail('client bridge source commit is missing or invalid')
+      if (typeof clientBridge.sourceDirty !== 'boolean') fail('client bridge sourceDirty must be a boolean')
+      if (typeof clientBridge.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(clientBridge.sha256)) fail('client bridge SHA-256 is missing or invalid')
+      if (!Number.isSafeInteger(clientBridge.sizeBytes) || clientBridge.sizeBytes < 1) fail('client bridge sizeBytes is missing or invalid')
+
+      if (clientBridge.path === CLIENT_BRIDGE_PATH) {
+        const artifactPath = path.resolve(bundleRoot, ...CLIENT_BRIDGE_PATH.split('/'))
+        if (!inside(bundleRoot, artifactPath) || !fs.existsSync(artifactPath)) {
+          fail('client bridge artifact is missing or escapes the bundle')
+        } else {
+          try {
+            const artifactStat = fs.lstatSync(artifactPath)
+            const realArtifactPath = fs.realpathSync(artifactPath)
+            if (!artifactStat.isFile() || artifactStat.isSymbolicLink()) fail('client bridge artifact must be a regular file, not a symbolic link')
+            if (!inside(realBundleRoot, realArtifactPath)) fail('client bridge artifact resolves outside the bundle')
+            if (artifactStat.isFile()) {
+              if (artifactStat.size !== clientBridge.sizeBytes) fail('client bridge artifact size does not match the manifest')
+              if (sha256(artifactPath) !== clientBridge.sha256.toLowerCase()) fail('client bridge artifact SHA-256 does not match the manifest')
+            }
+          } catch (error) {
+            fail(`client bridge artifact cannot be verified: ${error.message}`)
+          }
+        }
+      }
+
+      if (clientBridge.licenseFile === CLIENT_BRIDGE_LICENSE_PATH) {
+        const licensePath = path.resolve(bundleRoot, ...CLIENT_BRIDGE_LICENSE_PATH.split('/'))
+        if (!inside(bundleRoot, licensePath) || !fs.existsSync(licensePath)) {
+          fail('client bridge CC0-1.0 license file is missing or escapes the bundle')
+        } else {
+          try {
+            const licenseStat = fs.lstatSync(licensePath)
+            const realLicensePath = fs.realpathSync(licensePath)
+            if (!licenseStat.isFile() || licenseStat.isSymbolicLink()) fail('client bridge license must be a regular file, not a symbolic link')
+            if (!inside(realBundleRoot, realLicensePath)) fail('client bridge license resolves outside the bundle')
+            if (licenseStat.isFile() && !/Creative Commons Zero v1\.0 Universal|CC0 1\.0 Universal/i.test(fs.readFileSync(licensePath, 'utf8'))) {
+              fail('client bridge license contents do not identify CC0-1.0')
+            }
+          } catch (error) {
+            fail(`client bridge license cannot be verified: ${error.message}`)
+          }
+        }
+      }
+    }
 
     for (const item of manifest.packages || []) {
       if (typeof item.file !== 'string' || path.basename(item.file) !== item.file) {
@@ -189,6 +252,21 @@ function verifyBundle (bundleRoot) {
       const reason = privatePathReason(relative, stat.isDirectory())
       if (reason) fail(`${reason} included in bundle: ${relative}`)
 
+      const pathParts = relative.split(/[\\/]+/).filter(Boolean)
+      if (pathParts[0] === 'project' && pathParts[1] === 'tools' && pathParts[2] === 'agent-harness' && pathParts[3] === 'plugin-compatibility') {
+        fail(`out-of-scope plugin compatibility fixture included in bundle: ${relative}`)
+      }
+      if (pathParts.includes('.gradle')) fail(`generated Gradle cache included in bundle: ${relative}`)
+      if (pathParts[0] === 'project' && pathParts[1] === 'tools' && pathParts[2] === 'agent-harness' && pathParts[3] === 'fabric-client-bridge' && pathParts.includes('build')) {
+        const normalized = pathParts.join('/')
+        const allowedBridgeBuildPaths = new Set([
+          'project/tools/agent-harness/fabric-client-bridge/build',
+          'project/tools/agent-harness/fabric-client-bridge/build/libs',
+          CLIENT_BRIDGE_PATH
+        ])
+        if (!allowedBridgeBuildPaths.has(normalized)) fail(`unexpected generated bridge build artifact included in bundle: ${relative}`)
+      }
+
       let targetPath = filePath
       if (stat.isSymbolicLink()) {
         try {
@@ -204,6 +282,9 @@ function verifyBundle (bundleRoot) {
         stat = fs.statSync(targetPath)
       }
 
+      // npm ci creates node_modules after the source bundle is verified. It is
+      // generated install state, not part of the portable artifact inventory.
+      if (pathParts.includes('node_modules')) return
       if (!stat.isDirectory()) return
       const realPath = fs.realpathSync(targetPath)
       if (visited.has(realPath)) return

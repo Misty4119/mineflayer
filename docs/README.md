@@ -59,7 +59,7 @@ This file is the canonical README. The root README.md is ignored and generated f
 - [26.3 research and limits](minecraft-26.3-research.md)
 - [26.4.1 research and limits](minecraft-26.4-research.md)
 
-This source tree contains compatibility work for Java 26.2 (protocol 776, data version 4903), 26.3 (protocol 777, data version 5023), 26.4 (protocol 778, data version 5136), and 26.4.1 (protocol 779, data version 5141). The 26.4.1 work has local offline Vanilla coverage and focused Paper/Canvas beta compatibility probes; see the [research and acceptance record](minecraft-26.4-research.md) for exact test evidence and limits. These changes are newer than the published `mineflayer@4.39.0` package, so an ordinary npm install does not reproduce this source-tree implementation. The development topology uses adjacent node-minecraft-protocol, prismarine-chunk, prismarine-item, prismarine-physics, and prismarine-windows checkouts plus vendor/minecraft-data; see CONTEXT.md before attempting a cross-repository run.
+This source tree contains compatibility work for Java 26.2 (protocol 776, data version 4903), 26.3 (protocol 777, data version 5023), 26.4 (protocol 778, data version 5136), and 26.4.1 (protocol 779, data version 5141). Java 26.4.1 has local offline Vanilla coverage and limited rendered-client evidence; online authentication and plugin-specific visual behavior require separate validation. See the [research and acceptance record](minecraft-26.4-research.md) for exact evidence and limits. These changes are newer than the published `mineflayer@4.39.0` package, so an ordinary npm install does not reproduce this source-tree implementation. The development topology uses adjacent node-minecraft-protocol, prismarine-chunk, prismarine-item, prismarine-physics, and prismarine-windows checkouts plus vendor/minecraft-data; see CONTEXT.md before attempting a cross-repository run.
 
 ## Documentation
 
@@ -271,12 +271,19 @@ The most updated and useful are :
 
 ## Testing
 
-### Testing everything
+### Offline internal tests
 
-Simply run: 
+The default command runs the offline internal suites. It does not start a Vanilla server:
 
 ```bash
 npm test
+```
+
+Vanilla external tests are separate. Set an explicit allowlisted version before running them; the available values are `1.8.8`, `26.3`, `26.4`, and `26.4.1`.
+
+```powershell
+$env:MC_TEST_VERSIONS = '26.4.1'
+npm run mocha_test -- test/externalTest.js
 ```
 
 ### Testing specific version

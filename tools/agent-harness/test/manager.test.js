@@ -6,7 +6,8 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
-const { AgentHarnessManager } = require('../manager')
+const harness = require('../')
+const { AgentHarnessManager, createLocalResourceLimitProvider, recommendConcurrency } = require('../manager')
 
 async function makeOutputDir () {
   return fs.mkdtemp(path.join(os.tmpdir(), 'mineflayer-agent-harness-'))
@@ -15,6 +16,12 @@ async function makeOutputDir () {
 function delay (ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
+
+test('exports adaptive resource helpers from the harness entrypoint', () => {
+  assert.equal(harness.AgentHarnessManager, AgentHarnessManager)
+  assert.equal(harness.createLocalResourceLimitProvider, createLocalResourceLimitProvider)
+  assert.equal(harness.recommendConcurrency, recommendConcurrency)
+})
 
 test('runs headless and rendered cases concurrently within independent limits', async (t) => {
   const outputDir = await makeOutputDir()
@@ -342,4 +349,152 @@ test('keeps a failed attempt finalizing until cleanup and persistence, then retr
   assert.equal(preservedFirstOutput.error.message, 'first attempt failed')
   assert.equal(secondOutput.state, 'passed')
   assert.equal(secondOutput.attempt, 2)
+})
+
+test('recommends conservative caps from CPU, memory, disk, GPU, VRAM, and optional server load', () => {
+  const full = recommendConcurrency({
+    logicalCores: 20,
+    cpuUtilizationPercent: 20,
+    availableRamBytes: 64 * 1024 ** 3,
+    availableDiskBytes: 100 * 1024 ** 3,
+    gpuUtilizationPercent: 20,
+    availableVramBytes: 8 * 1024 ** 3,
+    serverLoadPercent: 10
+  })
+  assert.deepEqual(full.limits, { headless: 4, rendered: 2 })
+  assert.ok(full.reasons.headless.includes('server-load-within-policy'))
+  assert.ok(full.reasons.rendered.includes('gpu-and-vram-measured'))
+
+  const unavailable = recommendConcurrency({})
+  assert.deepEqual(unavailable.limits, { headless: 1, rendered: 1 })
+  assert.ok(unavailable.reasons.rendered.includes('gpu-or-vram-unavailable-cap-one'))
+  assert.ok(unavailable.reasons.headless.includes('server-load-unavailable'))
+
+  const constrained = recommendConcurrency({
+    logicalCores: 8,
+    cpuUtilizationPercent: 98,
+    availableRamBytes: 16 * 1024 ** 3,
+    availableDiskBytes: 2 * 1024 ** 3,
+    gpuUtilizationPercent: 96,
+    availableVramBytes: 8 * 1024 ** 3,
+    serverLoadPercent: 96
+  })
+  assert.deepEqual(constrained.limits, { headless: 0, rendered: 0 })
+})
+
+test('local capacity provider measures host resources and marks system-wide GPU scope', () => {
+  const provider = createLocalResourceLimitProvider({
+    outputDir: process.cwd(),
+    gpuReader: () => ({ available: true, scope: 'system-wide', utilizationPercent: 35, freeVramBytes: 8 * 1024 ** 3, devices: [{ index: 0, memoryFreeMiB: 8192 }] }),
+    serverLoadProvider: () => 30
+  })
+  const sample = provider()
+
+  assert.ok(sample.snapshot.cpu.logicalCores >= 1)
+  assert.equal(sample.snapshot.memory.available, true)
+  assert.ok(sample.snapshot.memory.availableBytes > 0)
+  assert.equal(sample.snapshot.disk.available, true)
+  assert.ok(sample.snapshot.disk.availableBytes > 0)
+  assert.equal(sample.snapshot.gpu.scope, 'system-wide')
+  assert.equal(sample.snapshot.gpu.utilizationPercent, 35)
+  assert.equal(sample.snapshot.serverLoad.percent, 30)
+  assert.ok(Number.isSafeInteger(sample.limits.headless) && sample.limits.headless >= 0 && sample.limits.headless <= 4)
+  assert.ok(Number.isSafeInteger(sample.limits.rendered) && sample.limits.rendered >= 0 && sample.limits.rendered <= 2)
+})
+
+test('adaptive admission rechecks capacity and records a sanitized resource snapshot', async (t) => {
+  const outputDir = await makeOutputDir()
+  t.after(() => fs.rm(outputDir, { recursive: true, force: true }))
+
+  let active = 0
+  let peak = 0
+  let providerCalls = 0
+  const manager = new AgentHarnessManager({
+    cases: [
+      { id: 'adaptive-a', identity: 'Adaptive A', class: 'headless' },
+      { id: 'adaptive-b', identity: 'Adaptive B', class: 'headless' }
+    ],
+    outputDir,
+    limits: { headless: 3, rendered: 1 },
+    resourceLimitProvider: () => {
+      providerCalls++
+      return {
+        limits: { headless: providerCalls === 1 ? 1 : 2, rendered: 1 },
+        snapshot: { cpu: { logicalCores: 8 }, reason: 'capacity-ok', token: 'do-not-write', profileName: 'private-name' }
+      }
+    },
+    runner: async () => {
+      active++
+      peak = Math.max(peak, active)
+      await delay(25)
+      active--
+      return { okay: true }
+    }
+  })
+
+  manager.startAll()
+  const results = await manager.waitForIdle()
+
+  assert.ok(providerCalls >= 2)
+  assert.equal(peak, 2)
+  assert.ok(results.every(result => result.state === 'passed'))
+  assert.ok(results.every(result => result.resourceAdmissions.length === 1))
+  assert.ok(results.every(result => result.resourceAdmissions[0].resourceSnapshot.cpu.logicalCores === 8))
+  assert.ok(results.every(result => result.resourceAdmissions[0].resourceSnapshot.reason === 'capacity-ok'))
+  assert.ok(results.every(result => !JSON.stringify(result).includes('do-not-write')))
+  assert.ok(results.every(result => !JSON.stringify(result).includes('private-name')))
+})
+
+test('adaptive queue pauses on provider errors and zero capacity, then wakes and recovers', async (t) => {
+  const outputDir = await makeOutputDir()
+  t.after(() => fs.rm(outputDir, { recursive: true, force: true }))
+
+  let providerCalls = 0
+  const manager = new AgentHarnessManager({
+    cases: [{ id: 'recover', identity: 'Recover Client', class: 'rendered' }],
+    outputDir,
+    limits: { headless: 1, rendered: 2 },
+    resourceCheckIntervalMs: 5,
+    resourceLimitProvider: () => {
+      providerCalls++
+      if (providerCalls === 1) throw new Error('token=never-record-this')
+      if (providerCalls === 2) return { limits: { headless: 0, rendered: 0 }, snapshot: { reason: 'gpu-busy' } }
+      return { limits: { headless: 1, rendered: 1 }, snapshot: { gpu: { utilizationPercent: 40, freeVramBytes: 4 * 1024 ** 3 } } }
+    },
+    runner: async () => ({ ready: true })
+  })
+
+  manager.startCase('recover')
+  assert.equal(manager.getStatus('recover').state, 'queued')
+  assert.equal(manager.getCapacityStatus().reason, 'resource-provider-failed')
+  const results = await manager.waitForIdle()
+  const result = results[0]
+
+  assert.ok(providerCalls >= 3)
+  assert.equal(result.state, 'passed')
+  assert.equal(result.resourceProviderFailures, 1)
+  assert.ok(result.resourceWaitCount >= 2)
+  assert.equal(result.resourceAdmissions[0].providerLimit, 1)
+  assert.equal(result.resourceAdmissions[0].resourceSnapshot.gpu.utilizationPercent, 40)
+  assert.ok(!JSON.stringify(result).includes('never-record-this'))
+})
+
+test('cleanup clears a pending adaptive capacity wake timer', async (t) => {
+  const outputDir = await makeOutputDir()
+  t.after(() => fs.rm(outputDir, { recursive: true, force: true }))
+
+  const manager = new AgentHarnessManager({
+    cases: [{ id: 'paused', identity: 'Paused Client', class: 'headless' }],
+    outputDir,
+    resourceCheckIntervalMs: 100,
+    resourceLimitProvider: () => ({ limits: { headless: 0, rendered: 0 }, snapshot: { reason: 'capacity-zero' } }),
+    runner: async () => ({ unexpected: true })
+  })
+  manager.startAll()
+  assert.notEqual(manager.resourceWakeTimer, null)
+
+  await manager.cleanup()
+
+  assert.equal(manager.resourceWakeTimer, null)
+  assert.equal(manager.getStatus('paused').state, 'cancelled')
 })

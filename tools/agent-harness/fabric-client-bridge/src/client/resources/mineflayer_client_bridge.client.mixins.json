@@ -3,7 +3,12 @@
   "package": "org.prismarinejs.mineflayer.clientbridge.mixin",
   "compatibilityLevel": "JAVA_25",
   "client": [
-    "MinecraftClientLifecycleMixin"
+    "MinecraftClientLifecycleMixin",
+    "WindowBackgroundModeMixin",
+    "GameRendererFrameCaptureMixin",
+    "AbstractContainerScreenInvoker",
+    "ResourcePackLifecycleMixin",
+    "ConnectionResourcePackResponseMixin"
   ],
   "injectors": {
     "defaultRequire": 1

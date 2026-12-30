@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises')
 const path = require('node:path')
+const { createLocalResourceLimitProvider, recommendConcurrency } = require('./resource-capacity')
 
 const CASE_CLASSES = new Set(['headless', 'rendered'])
 const DEFAULT_SECRET_KEYS = [
@@ -38,6 +39,31 @@ function positiveInteger (value, name, fallback) {
   if (value === undefined) return fallback
   if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`${name} must be a positive integer`)
   return value
+}
+
+function nonNegativeInteger (value, name) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(`${name} must be a non-negative integer`)
+  return value
+}
+
+function sanitizeResourceSnapshot (value, depth = 0, parentKey = '') {
+  if (value === null || typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'string') return ['reason', 'reasons', 'status', 'scope'].includes(parentKey) && /^[A-Za-z0-9_-]{1,80}$/.test(value) ? value : undefined
+  if (depth >= 5 || !value || typeof value !== 'object') return null
+  if (Array.isArray(value)) {
+    return value.slice(0, 32)
+      .map(item => sanitizeResourceSnapshot(item, depth + 1, parentKey))
+      .filter(item => item !== undefined)
+  }
+
+  const result = {}
+  for (const [key, child] of Object.entries(value).slice(0, 64)) {
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || /token|secret|password|cookie|authorization|credential|username|account|email/i.test(key)) continue
+    const safeValue = sanitizeResourceSnapshot(child, depth + 1, key)
+    if (safeValue !== undefined) result[key] = safeValue
+  }
+  return result
 }
 
 function collectSecretValues (value, secretKeySet, values = new Set(), seen = new WeakSet()) {
@@ -107,6 +133,10 @@ function makeRecord (spec, initialAttempt = 0) {
     droppedLogs: 0,
     result: null,
     error: null,
+    resourceAdmissions: [],
+    resourceWaitCount: 0,
+    resourceProviderFailures: 0,
+    resourceStatus: null,
     _cancel: null
   }
 }
@@ -127,7 +157,11 @@ function snapshot (record) {
     droppedEvents: record.droppedEvents,
     droppedLogs: record.droppedLogs,
     result: record.result,
-    error: record.error
+    error: record.error,
+    resourceAdmissions: record.resourceAdmissions.map(admission => ({ ...admission })),
+    resourceWaitCount: record.resourceWaitCount,
+    resourceProviderFailures: record.resourceProviderFailures,
+    resourceStatus: record.resourceStatus ? { ...record.resourceStatus } : null
   }
 }
 
@@ -217,7 +251,7 @@ function stopChild (child) {
 }
 
 class AgentHarnessManager {
-  constructor ({ cases, runner, outputDir, limits = {}, timeoutMs = 30000, secretKeys = [], maxCaptureEntries = 10000, initialAttempts = {} } = {}) {
+  constructor ({ cases, runner, outputDir, limits = {}, timeoutMs = 30000, secretKeys = [], maxCaptureEntries = 10000, initialAttempts = {}, resourceLimitProvider, resourceCheckIntervalMs = 1000 } = {}) {
     if (!Array.isArray(cases)) throw new TypeError('cases must be an array')
     if (typeof runner !== 'function') throw new TypeError('runner must be a function')
     if (typeof outputDir !== 'string' || outputDir.length === 0) throw new TypeError('outputDir must be a non-empty path')
@@ -233,6 +267,11 @@ class AgentHarnessManager {
     }
     this.defaultTimeoutMs = positiveInteger(timeoutMs, 'timeoutMs', 30000)
     this.maxCaptureEntries = positiveInteger(maxCaptureEntries, 'maxCaptureEntries', 10000)
+    if (resourceLimitProvider !== undefined && typeof resourceLimitProvider !== 'function') throw new TypeError('resourceLimitProvider must be a function')
+    this.resourceLimitProvider = resourceLimitProvider || null
+    this.resourceCheckIntervalMs = positiveInteger(resourceCheckIntervalMs, 'resourceCheckIntervalMs', 5000)
+    this.resourceWakeTimer = null
+    this.capacityStatus = { available: this.resourceLimitProvider === null, at: null, limits: { ...this.limits }, reason: this.resourceLimitProvider ? 'not-sampled' : 'adaptive-provider-not-configured' }
     this.runner = runner
     this.records = new Map()
     this.specs = new Map()
@@ -299,6 +338,10 @@ class AgentHarnessManager {
     return [...this.records.values()].map(snapshot)
   }
 
+  getCapacityStatus () {
+    return { ...this.capacityStatus, limits: { ...this.capacityStatus.limits } }
+  }
+
   async cancel (id) {
     const record = this._getRecord(id)
     if (record.state === 'queued') {
@@ -329,6 +372,10 @@ class AgentHarnessManager {
     record.droppedLogs = 0
     record.result = null
     record.error = null
+    record.resourceAdmissions = []
+    record.resourceWaitCount = 0
+    record.resourceProviderFailures = 0
+    record.resourceStatus = null
     this._queue(record)
     return snapshot(record)
   }
@@ -340,6 +387,7 @@ class AgentHarnessManager {
 
   async cleanup () {
     this.closed = true
+    this._clearResourceWake()
     for (const record of this.records.values()) {
       if (record.state === 'queued' || record.state === 'running') await this.cancel(record.id)
     }
@@ -367,17 +415,142 @@ class AgentHarnessManager {
   }
 
   _pump () {
-    let started = true
-    while (started) {
-      started = false
-      for (const record of this.records.values()) {
-        if (record.state !== 'queued' || this.active[record.class] >= this.limits[record.class]) continue
-        this._run(record)
-        started = true
-        break
+    this._clearResourceWake()
+    if (this.closed) {
+      this._notifyIdle()
+      return
+    }
+
+    const queuedRecords = [...this.records.values()].filter(record => record.state === 'queued')
+    if (queuedRecords.length === 0) {
+      if (!this.resourceLimitProvider) {
+        this.capacityStatus = {
+          available: true,
+          at: new Date().toISOString(),
+          limits: { ...this.limits },
+          reason: 'adaptive-provider-not-configured'
+        }
+      }
+      this._notifyIdle()
+      return
+    }
+
+    const decision = this._getCapacityDecision(queuedRecords.length)
+    this.capacityStatus = {
+      available: decision.available,
+      at: decision.at,
+      limits: { ...decision.limits },
+      providerLimits: decision.providerLimits ? { ...decision.providerLimits } : null,
+      reason: decision.reason,
+      snapshot: decision.snapshot
+    }
+
+    let started = false
+    for (const record of queuedRecords) {
+      if (this.active[record.class] >= decision.limits[record.class]) {
+        if (this.resourceLimitProvider) {
+          record.resourceWaitCount++
+          record.resourceProviderFailures += decision.available ? 0 : 1
+          record.resourceStatus = {
+            status: 'queued',
+            at: decision.at,
+            reason: decision.available ? (decision.limits[record.class] === 0 ? 'capacity-zero' : 'class-limit-reached') : 'capacity-provider-failed',
+            effectiveLimit: decision.limits[record.class],
+            active: this.active[record.class]
+          }
+        }
+        continue
+      }
+
+      const admission = this.resourceLimitProvider
+        ? {
+            at: decision.at,
+            configuredLimit: this.limits[record.class],
+            providerLimit: decision.providerLimits[record.class],
+            effectiveLimit: decision.limits[record.class],
+            activeBefore: this.active[record.class],
+            resourceSnapshot: decision.snapshot
+          }
+        : null
+      if (admission) record.resourceAdmissions.push(admission)
+      record.resourceStatus = admission
+        ? { status: 'admitted', at: decision.at, reason: 'capacity-admitted', effectiveLimit: decision.limits[record.class] }
+        : null
+      this._run(record)
+      started = true
+    }
+
+    if (queuedRecords.some(record => record.state === 'queued')) this._scheduleResourceWake()
+    if (started) this.capacityStatus.reason = 'capacity-admission-checked'
+    this._notifyIdle()
+  }
+
+  _getCapacityDecision (queuedCount) {
+    const at = new Date().toISOString()
+    if (!this.resourceLimitProvider) {
+      return {
+        available: true,
+        at,
+        limits: { ...this.limits },
+        providerLimits: null,
+        snapshot: null,
+        reason: 'static-limits'
       }
     }
-    this._notifyIdle()
+
+    try {
+      const provided = this.resourceLimitProvider({
+        at,
+        active: { ...this.active },
+        queuedCount,
+        configuredLimits: { ...this.limits }
+      })
+      if (!provided || typeof provided !== 'object' || Array.isArray(provided) || provided.then) {
+        throw new TypeError('resourceLimitProvider must synchronously return an object')
+      }
+      if (!provided.limits || typeof provided.limits !== 'object' || Array.isArray(provided.limits)) {
+        throw new TypeError('resourceLimitProvider must return a limits object')
+      }
+      const providerLimits = {
+        headless: nonNegativeInteger(provided.limits.headless, 'resource limits.headless'),
+        rendered: nonNegativeInteger(provided.limits.rendered, 'resource limits.rendered')
+      }
+      const limits = {
+        headless: Math.min(this.limits.headless, providerLimits.headless),
+        rendered: Math.min(this.limits.rendered, providerLimits.rendered)
+      }
+      return {
+        available: true,
+        at,
+        limits,
+        providerLimits,
+        snapshot: sanitizeResourceSnapshot(provided.snapshot) || {},
+        reason: 'resource-provider-available'
+      }
+    } catch {
+      return {
+        available: false,
+        at,
+        limits: { headless: 0, rendered: 0 },
+        providerLimits: null,
+        snapshot: null,
+        reason: 'resource-provider-failed'
+      }
+    }
+  }
+
+  _scheduleResourceWake () {
+    if (!this.resourceLimitProvider || this.closed || this.resourceWakeTimer) return
+    this.resourceWakeTimer = setTimeout(() => {
+      this.resourceWakeTimer = null
+      this._pump()
+    }, this.resourceCheckIntervalMs)
+  }
+
+  _clearResourceWake () {
+    if (!this.resourceWakeTimer) return
+    clearTimeout(this.resourceWakeTimer)
+    this.resourceWakeTimer = null
   }
 
   _run (record) {
@@ -573,4 +746,4 @@ class AgentHarnessManager {
   }
 }
 
-module.exports = { AgentHarnessManager }
+module.exports = { AgentHarnessManager, createLocalResourceLimitProvider, recommendConcurrency }

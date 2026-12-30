@@ -7,6 +7,8 @@ const crypto = require('node:crypto')
 const net = require('node:net')
 const { spawn } = require('node:child_process')
 const { EventEmitter } = require('node:events')
+const nbt = require('prismarine-nbt')
+const { DEFAULT_FOCUS_TIMEOUT_MS, focusProcessWindow } = require('./window-focus')
 
 const PROFILE_ID = '26.4.1-Fabric'
 const BASE_VERSION_ID = '26.4.1'
@@ -17,7 +19,12 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 3000
 const MAX_REQUEST_BYTES = 16 * 1024
 const MAX_RESPONSE_BYTES = 256 * 1024
 const MAX_LOG_BYTES = 2 * 1024 * 1024
-const REQUEST_OPS = new Set(['status', 'look', 'key', 'mouse', 'keyboard', 'interact', 'attack', 'closeScreen', 'screenshot', 'quit'])
+const DEFAULT_RENDER_SETTINGS = Object.freeze({ guiScale: 3, fov: 70, renderDistance: 4, simulationDistance: 8, maxFps: 60 })
+const RENDER_SETTING_KEYS = Object.freeze(['guiScale', 'fov', 'renderDistance', 'simulationDistance', 'maxFps'])
+const SERVER_PACK_POLICIES = new Set(['prompt', 'enabled', 'disabled'])
+const REQUEST_OPS = new Set(['status', 'settings', 'look', 'key', 'mouse', 'keyboard', 'interact', 'attack', 'closeScreen', 'screenshot', 'quit'])
+const ACTION_OPS = new Set(['look', 'key', 'mouse', 'keyboard', 'interact', 'attack', 'closeScreen', 'screenshot'])
+const MAX_ACTION_HISTORY = 512
 const KEY_NAMES = new Set(['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'])
 const MOUSE_BUTTONS = new Set(['left', 'right', 'middle', 'none'])
 const MOUSE_ACTIONS = new Set(['move', 'press', 'release', 'click'])
@@ -41,6 +48,102 @@ function finiteNumber (value, name, min, max) {
 function positiveInteger (value, name, max) {
   if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new TypeError(`${name} must be an integer from 1 to ${max}`)
   return value
+}
+
+function boundedInteger (value, name, min, max) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new TypeError(`${name} must be an integer from ${min} to ${max}`)
+  return value
+}
+
+function validateRenderSettings (settings = DEFAULT_RENDER_SETTINGS, resolution = { width: 1280, height: 720 }) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('renderSettings must be an object')
+  if (!resolution || !Number.isSafeInteger(resolution.width) || !Number.isSafeInteger(resolution.height)) {
+    throw new TypeError('renderSettings requires an integer client resolution')
+  }
+  for (const key of Object.keys(settings)) {
+    if (!RENDER_SETTING_KEYS.includes(key)) throw new TypeError(`renderSettings contains unsupported key ${key}`)
+  }
+  const maximumGuiScale = Math.max(1, Math.min(Math.floor(resolution.width / 320), Math.floor(resolution.height / 240)))
+  const result = { ...DEFAULT_RENDER_SETTINGS, ...settings }
+  result.guiScale = boundedInteger(result.guiScale, 'renderSettings.guiScale', 1, maximumGuiScale)
+  result.fov = boundedInteger(result.fov, 'renderSettings.fov', 30, 110)
+  result.renderDistance = boundedInteger(result.renderDistance, 'renderSettings.renderDistance', 2, 32)
+  result.simulationDistance = boundedInteger(result.simulationDistance, 'renderSettings.simulationDistance', 5, 32)
+  result.maxFps = boundedInteger(result.maxFps, 'renderSettings.maxFps', 10, 260)
+  return result
+}
+
+function serializeFovOptionValue (degrees) {
+  boundedInteger(degrees, 'FOV', 30, 110)
+  const normalized = String((degrees - 70) / 40)
+  return normalized.includes('.') ? normalized : `${normalized}.0`
+}
+
+function deserializeFovOptionValue (serialized) {
+  if (typeof serialized !== 'string' || serialized.trim() === '' || serialized.length > 32) throw new TypeError('serialized FOV must be a numeric string')
+  const normalized = Number(serialized)
+  if (!Number.isFinite(normalized)) throw new TypeError('serialized FOV must be finite')
+  return boundedInteger(Math.trunc(normalized * 40 + 70), 'decoded FOV', 30, 110)
+}
+
+function serializeRenderSettingsOptions (settings = DEFAULT_RENDER_SETTINGS, resolution = { width: 1280, height: 720 }) {
+  const valid = validateRenderSettings(settings, resolution)
+  return [
+    `guiScale:${valid.guiScale}`,
+    `fov:${serializeFovOptionValue(valid.fov)}`,
+    'fullscreen:false',
+    `renderDistance:${valid.renderDistance}`,
+    `simulationDistance:${valid.simulationDistance}`,
+    `maxFps:${valid.maxFps}`,
+    ''
+  ].join('\n')
+}
+
+function parseRenderSettingsOptions (text, resolution = { width: 1280, height: 720 }) {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > 64 * 1024) throw new TypeError('options.txt must be a string no larger than 64 KiB')
+  const entries = new Map()
+  for (const line of text.split(/\r?\n/)) {
+    const separator = line.indexOf(':')
+    if (separator < 1) continue
+    entries.set(line.slice(0, separator), line.slice(separator + 1).trim())
+  }
+  const readInteger = key => {
+    const raw = entries.get(key)
+    if (raw === undefined || !/^-?\d+$/.test(raw)) throw new Error(`options.txt is missing a valid ${key} setting`)
+    return Number(raw)
+  }
+  return validateRenderSettings({
+    guiScale: readInteger('guiScale'),
+    fov: deserializeFovOptionValue(entries.get('fov')),
+    renderDistance: readInteger('renderDistance'),
+    simulationDistance: readInteger('simulationDistance'),
+    maxFps: readInteger('maxFps')
+  }, resolution)
+}
+
+function validateClientRenderSettings (value, requestedResolution) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('client settings response must be an object')
+  const windowResolution = value.windowResolution
+  if (!windowResolution || typeof windowResolution !== 'object' || Array.isArray(windowResolution)) {
+    throw new TypeError('client settings response must include windowResolution')
+  }
+  const settings = validateRenderSettings({
+    guiScale: value.guiScale,
+    fov: value.fov,
+    renderDistance: value.renderDistance,
+    simulationDistance: value.simulationDistance,
+    maxFps: value.maxFps
+  }, requestedResolution)
+  const width = boundedInteger(windowResolution.width, 'client windowResolution.width', 320, 8192)
+  const height = boundedInteger(windowResolution.height, 'client windowResolution.height', 240, 8192)
+  return {
+    guiScale: settings.guiScale,
+    fov: settings.fov,
+    renderDistance: settings.renderDistance,
+    simulationDistance: settings.simulationDistance,
+    maxFps: settings.maxFps,
+    windowResolution: { width, height }
+  }
 }
 
 function resolveMinecraftRoot (minecraftRoot) {
@@ -190,6 +293,8 @@ async function resolveProfile (minecraftRoot) {
     }
   }
   if (!nativeDirectory) throw new Error(`${PROFILE_ID} has no pre-extracted local Windows native libraries; network downloads are disabled`)
+  const lwjglNativeDirectory = await realContainedPath(rootRealPath, path.join(nativeDirectory, 'lwjgl'), 'installed LWJGL native directory', 'directory')
+  await realContainedPath(rootRealPath, path.join(lwjglNativeDirectory, 'lwjgl.dll'), 'installed LWJGL Windows library')
 
   const mainClass = profile.mainClass
   const javaMajorVersion = profile.javaVersion?.majorVersion || parent?.javaVersion?.majorVersion
@@ -208,6 +313,7 @@ async function resolveProfile (minecraftRoot) {
     assetIndexId: assetIndex.id,
     assetIndexPath: realAssetIndexPath,
     nativeDirectory,
+    lwjglNativeDirectory,
     mainClass,
     javaComponent
   }
@@ -276,14 +382,42 @@ function flattenArguments (entries, platform, features = {}) {
   return result
 }
 
-function makeOfflineIdentity (clientId) {
-  const suffix = crypto.createHash('sha256').update(clientId).digest('hex').slice(0, 10)
-  const username = `MF${suffix}`
+function makeOfflineIdentity (clientId, offlineUsername) {
+  let username
+  if (offlineUsername === undefined) {
+    const suffix = crypto.createHash('sha256').update(clientId).digest('hex').slice(0, 10)
+    username = `MF${suffix}`
+  } else {
+    if (typeof offlineUsername !== 'string' || !/^[A-Za-z0-9_]{3,16}$/.test(offlineUsername)) {
+      throw new TypeError('offlineUsername must be a 3-16 character ASCII Minecraft username')
+    }
+    username = offlineUsername
+  }
   const uuidBytes = crypto.createHash('md5').update(`OfflinePlayer:${username}`).digest()
   uuidBytes[6] = (uuidBytes[6] & 0x0f) | 0x30
   uuidBytes[8] = (uuidBytes[8] & 0x3f) | 0x80
   const uuid = uuidBytes.toString('hex')
   return { username, uuid }
+}
+
+function buildServerListNbt (localServer, serverPackPolicy) {
+  const server = {
+    hidden: { type: 'byte', value: 1 },
+    ip: { type: 'string', value: `${localServer.host}:${localServer.port}` },
+    name: { type: 'string', value: 'Minecraft Server' }
+  }
+  if (serverPackPolicy === 'enabled') server.acceptTextures = { type: 'byte', value: 1 }
+  if (serverPackPolicy === 'disabled') server.acceptTextures = { type: 'byte', value: 0 }
+  return {
+    type: 'compound',
+    name: '',
+    value: {
+      servers: {
+        type: 'list',
+        value: { type: 'compound', value: [server] }
+      }
+    }
+  }
 }
 
 function validateLocalServer (localServer) {
@@ -345,7 +479,7 @@ function buildGameArguments (profile, options) {
   return result
 }
 
-function safeJvmArguments (profile, nativeDirectory, runDirectory) {
+function safeJvmArguments (profile, lwjglNativeDirectory, runDirectory) {
   const flat = flattenArguments(profile.arguments.jvm, 'win32', {})
   const accepted = []
   for (let index = 0; index < flat.length; index++) {
@@ -372,7 +506,8 @@ function safeJvmArguments (profile, nativeDirectory, runDirectory) {
     '-Xms512m',
     '-Xmx2048m',
     ...accepted,
-    `-Djava.library.path=${nativeDirectory}`,
+    `-Djava.library.path=${lwjglNativeDirectory}`,
+    `-Dorg.lwjgl.librarypath=${lwjglNativeDirectory}`,
     `-Djna.tmpdir=${path.join(nativeTmp, 'jna')}`,
     `-Dorg.lwjgl.system.SharedLibraryExtractPath=${path.join(nativeTmp, 'lwjgl')}`,
     `-Dio.netty.native.workdir=${path.join(nativeTmp, 'netty')}`,
@@ -450,7 +585,7 @@ function validateRequest (op, args, resolution = { width: 8192, height: 8192 }) 
   if (!REQUEST_OPS.has(op)) throw new TypeError(`unsupported bridge operation: ${String(op)}`)
   const value = args || {}
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('bridge operation arguments must be an object')
-  if (op === 'status' || op === 'interact' || op === 'attack' || op === 'closeScreen' || op === 'quit') return {}
+  if (op === 'status' || op === 'settings' || op === 'interact' || op === 'attack' || op === 'closeScreen' || op === 'quit') return {}
   if (op === 'look') {
     return {
       yaw: finiteNumber(value.yaw, 'yaw', -360, 360),
@@ -477,7 +612,10 @@ function validateRequest (op, args, resolution = { width: 8192, height: 8192 }) 
   }
   if (op === 'screenshot') {
     const name = safeComponent(value.name, 'screenshot name', 64)
-    return { name }
+    const minFrameSequence = value.minFrameSequence === undefined
+      ? 0
+      : boundedInteger(value.minFrameSequence, 'screenshot.minFrameSequence', 0, Number.MAX_SAFE_INTEGER)
+    return { name, minFrameSequence }
   }
   return {}
 }
@@ -631,13 +769,36 @@ class RenderedClientSession extends EventEmitter {
     const validatedArgs = validateRequest(op, args, this.resolution)
     const call = this._requestQueue.then(async () => {
       if (this._exit) throw new Error('rendered client process has exited')
-      return await connectBridgeRequest({
+      const requestedAt = new Date().toISOString()
+      const result = await connectBridgeRequest({
         port: this.bridgePort,
         token: this.bridgeToken,
         op,
         args: validatedArgs,
         timeoutMs: timeoutMs || this.requestTimeoutMs
       })
+      const completedAt = new Date().toISOString()
+      if (ACTION_OPS.has(op)) {
+        const action = {
+          actionId: result.actionId || null,
+          operation: op,
+          requestedAt,
+          completedAt,
+          completedAtEpochMs: Number.isSafeInteger(result.completedAtEpochMs) ? result.completedAtEpochMs : null,
+          frameSequence: Number.isSafeInteger(result.frameSequence) ? result.frameSequence : Number.isSafeInteger(result.clientFrameSequence) ? result.clientFrameSequence : null,
+          windowActive: typeof result.windowActive === 'boolean' ? result.windowActive : null,
+          nativeWindowFocused: typeof result.nativeWindowFocused === 'boolean' ? result.nativeWindowFocused : null,
+          nativeWindowFocusable: typeof result.nativeWindowFocusable === 'boolean' ? result.nativeWindowFocusable : null,
+          backgroundModeEnabled: typeof result.backgroundModeEnabled === 'boolean' ? result.backgroundModeEnabled : null,
+          arguments: validatedArgs
+        }
+        this.metadata.actions ||= []
+        this.metadata.actions.push(action)
+        if (this.metadata.actions.length > MAX_ACTION_HISTORY) this.metadata.actions.splice(0, this.metadata.actions.length - MAX_ACTION_HISTORY)
+        this.metadata.lastAction = action
+        await this._writeMetadata()
+      }
+      return result
     })
     this._requestQueue = call.catch(() => {})
     return call
@@ -645,11 +806,36 @@ class RenderedClientSession extends EventEmitter {
 
   async status () {
     const result = await this._enqueue('status', {})
-    if (result.clientId !== this.clientId || result.username !== this.username) throw new Error('bridge status identity does not match this isolated client')
+    const usernameMatches = result.username === this.username || (result.connected === false && result.username === null)
+    if (result.clientId !== this.clientId || !usernameMatches) {
+      throw new Error(`bridge status identity does not match this isolated client (expected clientId=${this.clientId}, username=${this.username}; observed clientId=${String(result.clientId)}, username=${String(result.username)}, connected=${String(result.connected)})`)
+    }
     if (result.contentWidth !== this.resolution.width || result.contentHeight !== this.resolution.height) {
       throw new Error('bridge content dimensions do not match this client resolution')
     }
+    if (!Number.isSafeInteger(result.frameSequence) || result.frameSequence < 0 || !Number.isSafeInteger(result.lastRenderedAtEpochMs) || result.lastRenderedAtEpochMs < 0) {
+      throw new Error('bridge status is missing rendered-frame sequence evidence')
+    }
     return result
+  }
+
+  async settings () {
+    return validateClientRenderSettings(await this._enqueue('settings', {}), this.resolution)
+  }
+
+  async focus () {
+    if (this.backgroundMode) throw new Error('window focus is disabled for this background rendered client')
+    if (this.closed || this._exit) throw new Error('rendered client session is not running')
+    if (!Number.isSafeInteger(this.child?.pid) || this.child.pid < 1) throw new Error('rendered client process has no valid PID for window focus')
+    const result = await this.focusWindowImpl(this.child.pid, { timeoutMs: this.focusTimeoutMs })
+    if (!result || result.focused !== true || result.pid !== this.child.pid || !Number.isSafeInteger(result.windowHandle) || result.windowHandle < 1) {
+      throw new Error('window focus implementation did not verify the rendered client foreground window')
+    }
+    this.metadata.lastFocusedAt = new Date().toISOString()
+    this.metadata.lastFocusPid = result.pid
+    this.metadata.lastFocusWindowHandle = result.windowHandle
+    await this._writeMetadata()
+    return { focused: true, pid: result.pid, windowHandle: result.windowHandle }
   }
 
   async look ({ yaw, pitch } = {}) { return await this._enqueue('look', { yaw, pitch }) }
@@ -667,13 +853,20 @@ class RenderedClientSession extends EventEmitter {
   async attack () { return await this._enqueue('attack', {}) }
   async closeScreen () { return await this._enqueue('closeScreen', {}) }
 
-  async screenshot ({ name } = {}) {
-    const result = await this._enqueue('screenshot', { name })
+  async screenshot ({ name, afterFrameSequence } = {}) {
+    const minFrameSequence = afterFrameSequence === undefined ? (await this.status()).frameSequence : boundedInteger(afterFrameSequence, 'afterFrameSequence', 0, Number.MAX_SAFE_INTEGER)
+    const result = await this._enqueue('screenshot', { name, minFrameSequence })
     if (typeof result.relativePath !== 'string' || !new RegExp(`^${name}\\.png$`).test(result.relativePath)) {
       throw new Error('bridge screenshot result returned an unsafe filename')
     }
     if (!Number.isSafeInteger(result.width) || result.width < 1 || !Number.isSafeInteger(result.height) || result.height < 1 || !/^[a-f0-9]{64}$/i.test(result.sha256 || '')) {
       throw new Error('bridge screenshot result is missing dimensions or a SHA-256 digest')
+    }
+    if (!Number.isSafeInteger(result.frameSequence) || result.frameSequence <= minFrameSequence ||
+      !Number.isSafeInteger(result.capturedAtEpochMs) || typeof result.windowActive !== 'boolean' ||
+      typeof result.nativeWindowFocused !== 'boolean' || typeof result.nativeWindowFocusable !== 'boolean' || typeof result.backgroundModeEnabled !== 'boolean' ||
+      result.minFrameSequence !== minFrameSequence || typeof result.actionId !== 'string') {
+      throw new Error('bridge screenshot did not prove a newly rendered frame with action and focus metadata')
     }
     const screenshotPath = path.join(this.screenshotsDir, result.relativePath)
     const relativePath = path.relative(this.screenshotsDir, screenshotPath)
@@ -700,7 +893,15 @@ class RenderedClientSession extends EventEmitter {
       width: result.width,
       height: result.height,
       sha256: screenshotSha256,
-      path: screenshotPath
+      path: screenshotPath,
+      actionId: result.actionId,
+      frameSequence: result.frameSequence,
+      minFrameSequence: result.minFrameSequence,
+      capturedAtEpochMs: result.capturedAtEpochMs,
+      windowActive: result.windowActive,
+      nativeWindowFocused: result.nativeWindowFocused,
+      nativeWindowFocusable: result.nativeWindowFocusable,
+      backgroundModeEnabled: result.backgroundModeEnabled
     }
   }
 
@@ -794,14 +995,19 @@ async function buildLaunchSpec (options) {
   const platform = options.platform || process.platform
   if (platform !== 'win32') throw new Error('the rendered client session currently supports Windows installations only')
   const localServer = validateLocalServer(options.localServer)
+  const serverPackPolicy = options.serverPackPolicy ?? 'prompt'
+  if (!SERVER_PACK_POLICIES.has(serverPackPolicy)) throw new TypeError('serverPackPolicy must be prompt, enabled, or disabled')
+  const backgroundMode = options.backgroundMode ?? false
+  if (typeof backgroundMode !== 'boolean') throw new TypeError('backgroundMode must be a boolean')
   const minecraftRoot = resolveMinecraftRoot(options.minecraftRoot)
   const profileInfo = await resolveProfile(minecraftRoot)
   const clientId = safeComponent(options.clientId || crypto.randomUUID().replaceAll('-', '').slice(0, 12), 'clientId', 32)
-  const identity = makeOfflineIdentity(clientId)
+  const identity = makeOfflineIdentity(clientId, options.offlineUsername)
   const resolution = options.resolution || { width: 1280, height: 720 }
   const width = positiveInteger(resolution.width, 'resolution.width', 8192)
   const height = positiveInteger(resolution.height, 'resolution.height', 8192)
   if (width < 320 || height < 240) throw new TypeError('resolution must be at least 320x240')
+  const renderSettings = validateRenderSettings(options.renderSettings, { width, height })
   const outputRoot = options.outputRoot
   if (typeof outputRoot !== 'string' || outputRoot.trim() === '') throw new TypeError('outputRoot is required and must be a non-empty path')
   const port = options.bridgePort === undefined ? await (options.allocatePortImpl || reserveLoopbackPort)() : positiveInteger(options.bridgePort, 'bridgePort', 65535)
@@ -816,6 +1022,11 @@ async function buildLaunchSpec (options) {
   const sourceBridgeJar = await fs.promises.realpath(bridgeJarResolved)
   const javaPath = await resolveJavaPath(options, profileInfo)
   const { outputRootReal, runDirectory } = await createUniqueRunDirectory(path.resolve(outputRoot), clientId, port)
+  const optionsText = serializeRenderSettingsOptions(renderSettings, { width, height })
+  await fs.promises.writeFile(path.join(runDirectory, 'options.txt'), optionsText, { encoding: 'utf8', flag: 'wx' })
+  if (localServer) {
+    await fs.promises.writeFile(path.join(runDirectory, 'servers.dat'), nbt.writeUncompressed(buildServerListNbt(localServer, serverPackPolicy)), { flag: 'wx' })
+  }
   const modsDir = path.join(runDirectory, 'mods')
   const copiedBridgeJar = path.join(modsDir, 'mineflayer-client-bridge.jar')
   await fs.promises.copyFile(sourceBridgeJar, copiedBridgeJar, fs.constants.COPYFILE_EXCL)
@@ -831,12 +1042,13 @@ async function buildLaunchSpec (options) {
   })
   const classpath = [profileInfo.clientJarPath, ...profileInfo.libraryPaths].join(path.delimiter)
   if (classpath.length > 28000) throw new Error('local Minecraft classpath exceeds the Windows launch argument size limit')
-  const jvmArgs = safeJvmArguments(profileInfo.profile, profileInfo.nativeDirectory, runDirectory)
+  const jvmArgs = safeJvmArguments(profileInfo.profile, profileInfo.lwjglNativeDirectory, runDirectory)
   jvmArgs.push(
     `-Dmineflayer.clientBridge.port=${port}`,
     `-Dmineflayer.clientBridge.token=${bridgeToken}`,
     `-Dmineflayer.clientBridge.outputDir=${path.join(runDirectory, 'screenshots')}`,
     `-Dmineflayer.clientBridge.clientId=${clientId}`,
+    `-Dmineflayer.clientBridge.backgroundMode=${backgroundMode}`,
     '-cp',
     classpath,
     profileInfo.mainClass,
@@ -862,17 +1074,24 @@ async function buildLaunchSpec (options) {
     username: identity.username,
     uuid: identity.uuid,
     localServer,
-    resolution: { width, height }
+    resolution: { width, height },
+    renderSettings,
+    serverPackPolicy,
+    backgroundMode
   }
 }
 
 async function createRenderedClientSession (options = {}) {
-  const launchSpec = await buildLaunchSpec(options)
   const spawnImpl = options.spawnImpl || spawn
   if (typeof spawnImpl !== 'function') throw new TypeError('spawnImpl must be a function')
+  const focusWindowImpl = options.focusWindowImpl || focusProcessWindow
+  if (typeof focusWindowImpl !== 'function') throw new TypeError('focusWindowImpl must be a function')
+  const focusTimeoutMs = options.focusTimeoutMs === undefined ? DEFAULT_FOCUS_TIMEOUT_MS : positiveInteger(options.focusTimeoutMs, 'focusTimeoutMs', 15000)
+  if (focusTimeoutMs < 1000) throw new TypeError('focusTimeoutMs must be at least 1000 ms')
   const maxLogBytes = options.maxLogBytes === undefined ? MAX_LOG_BYTES : positiveInteger(options.maxLogBytes, 'maxLogBytes', MAX_LOG_BYTES)
   const bridgeReadyTimeoutMs = options.bridgeReadyTimeoutMs === undefined ? DEFAULT_BRIDGE_READY_TIMEOUT_MS : positiveInteger(options.bridgeReadyTimeoutMs, 'bridgeReadyTimeoutMs', 120000)
   const requestTimeoutMs = options.requestTimeoutMs === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : positiveInteger(options.requestTimeoutMs, 'requestTimeoutMs', 30000)
+  const launchSpec = await buildLaunchSpec(options)
   const metadata = {
     schemaVersion: 1,
     state: 'prepared',
@@ -886,6 +1105,13 @@ async function createRenderedClientSession (options = {}) {
     bridgeHost: BRIDGE_HOST,
     bridgePort: launchSpec.bridgePort,
     resolution: launchSpec.resolution,
+    requestedRenderSettings: launchSpec.renderSettings,
+    renderSettings: null,
+    renderSettingsObservation: null,
+    clientSettingsObservation: null,
+    serverPackPolicy: launchSpec.serverPackPolicy,
+    backgroundMode: launchSpec.backgroundMode,
+    actions: [],
     localServer: launchSpec.localServer ? { host: launchSpec.localServer.host, port: launchSpec.localServer.port } : null,
     stdoutPath: launchSpec.stdoutPath,
     stderrPath: launchSpec.stderrPath,
@@ -930,11 +1156,52 @@ async function createRenderedClientSession (options = {}) {
     metadata,
     requestTimeoutMs,
     bridgeReadyTimeoutMs,
+    focusWindowImpl,
+    focusTimeoutMs,
     resolution: launchSpec.resolution,
+    renderSettings: launchSpec.renderSettings,
+    backgroundMode: launchSpec.backgroundMode,
     maxLogBytes
   })
   try {
     await session.waitForBridge(bridgeReadyTimeoutMs)
+    const optionsFilePath = path.join(session.gameDir, 'options.txt')
+    const optionsStat = await fs.promises.lstat(optionsFilePath)
+    if (!optionsStat.isFile() || optionsStat.isSymbolicLink() || optionsStat.size > 64 * 1024) {
+      throw new Error('isolated options.txt is not a bounded regular file')
+    }
+    const observedSettings = parseRenderSettingsOptions(await fs.promises.readFile(optionsFilePath, 'utf8'), session.resolution)
+    const matchesRequested = RENDER_SETTING_KEYS.every(key => observedSettings[key] === launchSpec.renderSettings[key])
+    const observation = {
+      source: 'isolated-game-directory/options.txt after bridge-ready',
+      optionsFilePath,
+      observedAt: new Date().toISOString(),
+      values: observedSettings,
+      matchesRequested,
+      runtimeOptionsConfirmed: false
+    }
+    const clientSettings = await session.settings()
+    const clientSettingMismatches = RENDER_SETTING_KEYS.filter(key => clientSettings[key] !== launchSpec.renderSettings[key])
+    if (clientSettings.windowResolution.width !== launchSpec.resolution.width || clientSettings.windowResolution.height !== launchSpec.resolution.height) {
+      clientSettingMismatches.push('windowResolution')
+    }
+    const clientSettingsObservation = {
+      source: 'Minecraft Options and Window on client thread after bridge-ready',
+      observedAt: new Date().toISOString(),
+      values: clientSettings,
+      matchesRequested: clientSettingMismatches.length === 0,
+      mismatchedFields: clientSettingMismatches
+    }
+    session.renderSettings = Object.fromEntries(RENDER_SETTING_KEYS.map(key => [key, clientSettings[key]]))
+    session.renderSettingsObservation = observation
+    session.clientSettingsObservation = clientSettingsObservation
+    metadata.renderSettings = session.renderSettings
+    metadata.renderSettingsObservation = observation
+    metadata.clientSettingsObservation = clientSettingsObservation
+    await session._writeMetadata()
+    if (clientSettingMismatches.length > 0) {
+      throw new Error(`rendered client settings do not match requested values: ${clientSettingMismatches.join(', ')}`)
+    }
   } catch (error) {
     try { await session.close({ timeoutMs: 2000 }) } catch {}
     throw error
@@ -949,9 +1216,17 @@ module.exports = {
   MAX_REQUEST_BYTES,
   MAX_RESPONSE_BYTES,
   MAX_LOG_BYTES,
+  SERVER_PACK_POLICIES,
+  DEFAULT_RENDER_SETTINGS,
+  validateRenderSettings,
+  serializeFovOptionValue,
+  deserializeFovOptionValue,
+  serializeRenderSettingsOptions,
+  parseRenderSettingsOptions,
   resolveMinecraftRoot,
   resolveProfile,
   buildLaunchSpec,
+  buildServerListNbt,
   createRenderedClientSession,
   RenderedClientSession,
   reserveLoopbackPort,

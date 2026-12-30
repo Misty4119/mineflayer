@@ -6,6 +6,7 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
+const { resolveResourceAware } = require('../cli')
 
 test('CLI runs JSON cases and reruns only previously failed cases into a new attempt directory', async (t) => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mineflayer-agent-harness-cli-'))
@@ -67,4 +68,36 @@ test('CLI runs JSON cases and reruns only previously failed cases into a new att
   assert.equal(singleBatch.results[0].attempt, 2)
   assert.equal(singleBatch.results[1].attempt, 2)
   assert.ok(await fs.stat(path.join(tempDir, 'out', 'untouched', 'attempt-2', 'result.json')))
+})
+
+test('CLI resourceAware config enables validated local admission and persists sanitized measurements', async (t) => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mineflayer-agent-harness-resource-cli-'))
+  t.after(() => fs.rm(tempDir, { recursive: true, force: true }))
+
+  assert.throws(() => resolveResourceAware({ enabled: true, shell: 'arbitrary-code' }, path.join(tempDir, 'out')), /resourceAware contains unsupported options/)
+  assert.throws(() => resolveResourceAware({ enabled: 'true' }, path.join(tempDir, 'out')), /enabled must be a boolean/)
+  assert.equal(resolveResourceAware({ enabled: false }, path.join(tempDir, 'out')), null)
+
+  const runnerPath = path.join(tempDir, 'runner.js')
+  const configPath = path.join(tempDir, 'cases.json')
+  await fs.writeFile(runnerPath, 'module.exports = async () => ({ okay: true })\n')
+  await fs.writeFile(configPath, `${JSON.stringify({
+    runner: './runner.js',
+    outputDir: './out',
+    limits: { headless: 1, rendered: 1 },
+    resourceAware: { enabled: true, checkIntervalMs: 100, maxHeadless: 1, maxRendered: 1 },
+    cases: [{ id: 'resource-case', identity: 'Resource Client', class: 'headless' }]
+  }, null, 2)}\n`)
+
+  const cliPath = path.resolve(__dirname, '..', 'cli.js')
+  const run = spawnSync(process.execPath, [cliPath, '--config', configPath], { encoding: 'utf8', timeout: 15000 })
+  assert.equal(run.status, 0, run.stderr)
+  const batch = JSON.parse(await fs.readFile(path.join(tempDir, 'out', 'results.json'), 'utf8'))
+  const result = batch.results[0]
+  assert.equal(result.state, 'passed')
+  assert.equal(result.resourceAdmissions.length, 1)
+  assert.ok(result.resourceAdmissions[0].resourceSnapshot.cpu.logicalCores >= 1)
+  assert.equal(result.resourceProviderFailures, 0)
+  const summary = JSON.parse(run.stdout)
+  assert.equal(summary.results[0].resourceAdmissionCount, 1)
 })

@@ -1,8 +1,10 @@
 package org.prismarinejs.mineflayer.clientbridge;
 
 import com.google.gson.JsonElement;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -10,15 +12,21 @@ import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
+import net.minecraft.client.gui.components.inventory.SlotWidget;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
+import org.lwjgl.sdl.SDLVideo;
+import org.prismarinejs.mineflayer.clientbridge.mixin.AbstractContainerScreenInvoker;
 
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
@@ -38,6 +46,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HexFormat;
@@ -45,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -53,6 +64,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Bounded one-request-per-connection JSON control service for a local QA client. */
 final class ClientBridgeServer implements AutoCloseable {
@@ -61,6 +73,11 @@ final class ClientBridgeServer implements AutoCloseable {
     private static final long CLIENT_ACTION_TIMEOUT_SECONDS = 8;
     private static final long MAX_KEY_HOLD_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final int MAX_ID_LENGTH = 128;
+    private static final int MAX_ACTIVE_SERVER_PACK_IDS = 32;
+    private static final int MAX_STATUS_GUI_DIMENSION = 32_768;
+    private static final int MAX_STATUS_SLOT_INDEX = 65_535;
+    private static final int MAX_STATUS_ITEM_ID_LENGTH = 128;
+    private static final int MAX_RESOURCE_PACK_EVENTS = 32;
     private static final String SCREENSHOT_NAME_REGEX = "[A-Za-z0-9_-]{1,64}";
 
     private final int port;
@@ -81,8 +98,14 @@ final class ClientBridgeServer implements AutoCloseable {
     private final Map<ControlKey, Long> heldUntil = new EnumMap<>(ControlKey.class);
     private final Map<KeyboardKey, Long> heldKeyboardUntil = new EnumMap<>(KeyboardKey.class);
     private final Map<Integer, Long> heldMouseUntil = new java.util.HashMap<>();
+    private final ArrayDeque<ResourcePackEvent> resourcePackEvents = new ArrayDeque<>();
+    private final ConcurrentLinkedQueue<PendingScreenshot> pendingScreenshots = new ConcurrentLinkedQueue<>();
+    private final AtomicLong renderFrameSequence = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile boolean connectedLastTick;
+    private volatile long lastRenderedAtEpochMs;
+    private long resourcePackEventSequence;
+    private long resourcePackEventDroppedCount;
     private Thread acceptThread;
 
     private static ServerSocket createServerSocket() {
@@ -185,7 +208,15 @@ final class ClientBridgeServer implements AutoCloseable {
             authenticated = true;
             String operation = requireString(request, "op", 32);
             Dispatch dispatch = dispatch(operation, request);
-            writeJson(socket, success(id, dispatch.result()));
+            JsonObject result = dispatch.result();
+            result.addProperty("actionId", id);
+            result.addProperty("clientFrameSequence", renderFrameSequence.get());
+            result.addProperty("completedAtEpochMs", System.currentTimeMillis());
+            JsonObject windowState = onClientThread(this::windowState);
+            for (Map.Entry<String, JsonElement> entry : windowState.entrySet()) {
+                if (!result.has(entry.getKey())) result.add(entry.getKey(), entry.getValue());
+            }
+            writeJson(socket, success(id, result));
             if (dispatch.stopAfterResponse()) {
                 Minecraft.getInstance().execute(() -> {
                     releaseAllInputs();
@@ -215,6 +246,7 @@ final class ClientBridgeServer implements AutoCloseable {
     private Dispatch dispatch(String operation, JsonObject request) throws BridgeException {
         return switch (operation) {
             case "status" -> new Dispatch(onClientThread(this::status), false);
+            case "settings" -> new Dispatch(onClientThread(this::settings), false);
             case "look" -> new Dispatch(onClientThread(() -> look(request)), false);
             case "key" -> new Dispatch(onClientThread(() -> key(request)), false);
             case "mouse" -> new Dispatch(onClientThread(() -> mouse(request)), false);
@@ -242,6 +274,12 @@ final class ClientBridgeServer implements AutoCloseable {
         result.addProperty("dimension", connected ? level.dimension().identifier().toString() : (String) null);
         result.addProperty("contentWidth", minecraft.getWindow().getScreenWidth());
         result.addProperty("contentHeight", minecraft.getWindow().getScreenHeight());
+        result.addProperty("windowActive", minecraft.isWindowActive());
+        addWindowState(result, minecraft);
+        result.addProperty("frameSequence", renderFrameSequence.get());
+        result.addProperty("lastRenderedAtEpochMs", lastRenderedAtEpochMs);
+        result.add("scaledMouse", scaledMouseState(minecraft));
+        result.add("containerHover", containerHoverState(minecraft));
 
         if (connected) {
             JsonObject position = new JsonObject();
@@ -257,12 +295,223 @@ final class ClientBridgeServer implements AutoCloseable {
             result.add("pitch", JsonNull.INSTANCE);
         }
 
-        result.addProperty("screen", minecraft.gui.screen() == null
+        var screen = minecraft.gui.screen();
+        result.addProperty("screen", screen == null
                 ? null
-                : bounded(minecraft.gui.screen().getClass().getName(), 256));
+                : bounded(screen.getClass().getName(), 256));
+        result.addProperty("screenTitle", screen == null ? null : bounded(screen.getTitle().getString(), 256));
         result.add("target", connected ? target(minecraft) : JsonNull.INSTANCE);
+        result.add("resourcePack", resourcePackState(minecraft));
         return result;
     }
+
+    private JsonObject windowState() {
+        return windowState(Minecraft.getInstance()).json();
+    }
+
+    private static WindowState windowState(Minecraft minecraft) {
+        long flags = SDLVideo.SDL_GetWindowFlags(minecraft.getWindow().handle());
+        return new WindowState(
+                minecraft.isWindowActive(),
+                (flags & SDLVideo.SDL_WINDOW_INPUT_FOCUS) != 0,
+                (flags & SDLVideo.SDL_WINDOW_NOT_FOCUSABLE) == 0,
+                Boolean.getBoolean("mineflayer.clientBridge.backgroundMode")
+        );
+    }
+
+    private static void addWindowState(JsonObject target, Minecraft minecraft) {
+        WindowState state = windowState(minecraft);
+        target.addProperty("windowActive", state.windowActive());
+        target.addProperty("nativeWindowFocused", state.nativeWindowFocused());
+        target.addProperty("nativeWindowFocusable", state.nativeWindowFocusable());
+        target.addProperty("backgroundModeEnabled", state.backgroundModeEnabled());
+    }
+
+    private JsonObject settings() {
+        Minecraft minecraft = Minecraft.getInstance();
+        var window = minecraft.getWindow();
+        JsonObject result = new JsonObject();
+        result.addProperty("fov", minecraft.options.fov().get());
+        result.addProperty("renderDistance", minecraft.options.renderDistance().get());
+        result.addProperty("simulationDistance", minecraft.options.simulationDistance().get());
+        result.addProperty("maxFps", minecraft.options.framerateLimit().get());
+        result.addProperty("guiScale", minecraft.options.guiScale().get());
+        JsonObject windowResolution = new JsonObject();
+        windowResolution.addProperty("width", window.getScreenWidth());
+        windowResolution.addProperty("height", window.getScreenHeight());
+        result.add("windowResolution", windowResolution);
+        return result;
+    }
+
+    private JsonObject scaledMouseState(Minecraft minecraft) {
+        var window = minecraft.getWindow();
+        int guiWidth = window.getGuiScaledWidth();
+        int guiHeight = window.getGuiScaledHeight();
+        boolean validDimensions = guiWidth > 0 && guiHeight > 0
+                && guiWidth <= MAX_STATUS_GUI_DIMENSION
+                && guiHeight <= MAX_STATUS_GUI_DIMENSION;
+        double x = minecraft.mouseHandler.getScaledXPos(window);
+        double y = minecraft.mouseHandler.getScaledYPos(window);
+        boolean validPosition = validDimensions && Double.isFinite(x) && Double.isFinite(y)
+                && x >= 0.0 && y >= 0.0 && x < guiWidth && y < guiHeight;
+
+        JsonObject result = new JsonObject();
+        result.addProperty("available", validPosition);
+        result.addProperty("guiWidth", validDimensions ? guiWidth : null);
+        result.addProperty("guiHeight", validDimensions ? guiHeight : null);
+        result.add("x", validPosition ? new JsonPrimitive(x) : JsonNull.INSTANCE);
+        result.add("y", validPosition ? new JsonPrimitive(y) : JsonNull.INSTANCE);
+        return result;
+    }
+
+    private JsonObject containerHoverState(Minecraft minecraft) {
+        JsonObject result = new JsonObject();
+        result.add("hoveredSlotIndex", JsonNull.INSTANCE);
+        result.add("hoveredItemId", JsonNull.INSTANCE);
+        result.add("widgetHovered", JsonNull.INSTANCE);
+
+        var screen = minecraft.gui.screen();
+        if (!(screen instanceof AbstractContainerScreen<?> containerScreen)) {
+            result.addProperty("available", false);
+            result.addProperty("reason", screen == null ? "no_screen" : "not_container_screen");
+            return result;
+        }
+
+        try {
+            SlotWidget hoveredWidget = ((AbstractContainerScreenInvoker) (Object) containerScreen)
+                    .mineflayerBridge$getHoveredSlot();
+            result.addProperty("available", true);
+            if (hoveredWidget == null) {
+                return result;
+            }
+
+            Slot slot = hoveredWidget.slot();
+            if (slot == null || slot.index < 0 || slot.index > MAX_STATUS_SLOT_INDEX) {
+                result.addProperty("available", false);
+                result.addProperty("reason", "slot_index_out_of_range");
+                return result;
+            }
+
+            result.addProperty("hoveredSlotIndex", slot.index);
+            result.addProperty("widgetHovered", hoveredWidget.isHovered());
+            ItemStack item = slot.getItem();
+            if (!item.isEmpty()) {
+                var itemId = BuiltInRegistries.ITEM.getKey(item.getItem());
+                if (itemId != null) {
+                    result.addProperty("hoveredItemId", bounded(itemId.toString(), MAX_STATUS_ITEM_ID_LENGTH));
+                }
+            }
+        } catch (RuntimeException exception) {
+            result.addProperty("available", false);
+            result.addProperty("reason", "inspection_unavailable");
+            result.add("hoveredSlotIndex", JsonNull.INSTANCE);
+            result.add("hoveredItemId", JsonNull.INSTANCE);
+            result.add("widgetHovered", JsonNull.INSTANCE);
+        }
+        return result;
+    }
+
+    private JsonObject resourcePackState(Minecraft minecraft) {
+        JsonObject result = new JsonObject();
+        result.addProperty("source", "client_resource_manager");
+        JsonArray activeServerPackIds = new JsonArray();
+        result.add("activeServerPackIds", activeServerPackIds);
+
+        try {
+            var resourceManager = minecraft.getResourceManager();
+            if (resourceManager == null) {
+                result.addProperty("state", "unknown");
+                result.addProperty("observationAvailable", false);
+                result.add("reportedActiveServerPackIdCount", JsonNull.INSTANCE);
+                result.add("activeServerPackIdsTruncated", JsonNull.INSTANCE);
+                appendResourcePackEventHistory(result);
+                return result;
+            }
+
+            var observedIds = resourceManager.listPacks()
+                    .map(pack -> pack.packId())
+                    .filter(packId -> packId != null && packId.startsWith("server/"))
+                    .distinct()
+                    .sorted()
+                    .limit(MAX_ACTIVE_SERVER_PACK_IDS + 1L)
+                    .toList();
+            boolean truncated = observedIds.size() > MAX_ACTIVE_SERVER_PACK_IDS;
+            int reportedCount = Math.min(observedIds.size(), MAX_ACTIVE_SERVER_PACK_IDS);
+            for (int index = 0; index < reportedCount; index++) {
+                activeServerPackIds.add(observedIds.get(index));
+            }
+
+            result.addProperty("state", reportedCount > 0 ? "active" : "none");
+            result.addProperty("observationAvailable", true);
+            result.addProperty("reportedActiveServerPackIdCount", reportedCount);
+            result.addProperty("activeServerPackIdsTruncated", truncated);
+        } catch (RuntimeException exception) {
+            result.addProperty("state", "unknown");
+            result.addProperty("observationAvailable", false);
+            result.add("reportedActiveServerPackIdCount", JsonNull.INSTANCE);
+            result.add("activeServerPackIdsTruncated", JsonNull.INSTANCE);
+        }
+        appendResourcePackEventHistory(result);
+        return result;
+    }
+
+    void recordResourcePackPush(UUID id, boolean required) {
+        recordResourcePackEvent("push", id, required, null);
+    }
+
+    void recordResourcePackPop(UUID id) {
+        recordResourcePackEvent("pop", id, null, null);
+    }
+
+    void recordResourcePackResponse(UUID id, String action) {
+        recordResourcePackEvent("response", id, null, action);
+    }
+
+    private void recordResourcePackEvent(String type, UUID id, Boolean required, String status) {
+        synchronized (resourcePackEvents) {
+            if (resourcePackEvents.size() == MAX_RESOURCE_PACK_EVENTS) {
+                resourcePackEvents.removeFirst();
+                resourcePackEventDroppedCount++;
+            }
+            resourcePackEvents.addLast(new ResourcePackEvent(
+                    ++resourcePackEventSequence,
+                    Instant.now().toEpochMilli(),
+                    type,
+                    id == null ? null : id.toString(),
+                    required,
+                    status
+            ));
+        }
+    }
+
+    private void appendResourcePackEventHistory(JsonObject result) {
+        JsonArray events = new JsonArray();
+        synchronized (resourcePackEvents) {
+            for (ResourcePackEvent event : resourcePackEvents) {
+                JsonObject entry = new JsonObject();
+                entry.addProperty("sequence", event.sequence());
+                entry.addProperty("atEpochMs", event.atEpochMs());
+                entry.addProperty("type", event.type());
+                entry.addProperty("id", event.id());
+                entry.addProperty("required", event.required());
+                entry.addProperty("status", event.status());
+                events.add(entry);
+            }
+            result.addProperty("eventHistoryAvailable", true);
+            result.addProperty("eventHistoryLimit", MAX_RESOURCE_PACK_EVENTS);
+            result.addProperty("eventHistoryDropped", resourcePackEventDroppedCount);
+        }
+        result.add("events", events);
+    }
+
+    private record ResourcePackEvent(
+            long sequence,
+            long atEpochMs,
+            String type,
+            String id,
+            Boolean required,
+            String status
+    ) {}
 
     private JsonElement target(Minecraft minecraft) {
         HitResult hit = minecraft.hitResult;
@@ -481,31 +730,24 @@ final class ClientBridgeServer implements AutoCloseable {
         if (!name.matches(SCREENSHOT_NAME_REGEX)) {
             throw new BridgeException("invalid_argument", "screenshot name must match [A-Za-z0-9_-]{1,64}");
         }
+        long minFrameSequence = requireFrameSequence(request, "minFrameSequence");
+        if (pendingScreenshots.size() >= 8) {
+            throw new BridgeException("busy", "Screenshot queue is full");
+        }
+        CompletableFuture<RenderedScreenshot> imageFuture = new CompletableFuture<>();
+        PendingScreenshot pending = new PendingScreenshot(imageFuture, minFrameSequence);
+        if (closed.get()) throw new BridgeException("stopping", "Client bridge is stopping");
+        pendingScreenshots.add(pending);
 
-        Minecraft minecraft = Minecraft.getInstance();
-        CompletableFuture<NativeImage> imageFuture = new CompletableFuture<>();
-        minecraft.execute(() -> {
-            if (imageFuture.isCancelled()) {
-                return;
-            }
-            try {
-                Screenshot.takeScreenshot(minecraft.gameRenderer.mainRenderTarget(), image -> {
-                    if (!imageFuture.complete(image)) {
-                        image.close();
-                    }
-                });
-            } catch (RuntimeException exception) {
-                imageFuture.completeExceptionally(exception);
-            }
-        });
-
-        NativeImage captured;
+        RenderedScreenshot rendered;
         try {
-            captured = imageFuture.get(CLIENT_ACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            rendered = imageFuture.get(CLIENT_ACTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException exception) {
+            pendingScreenshots.remove(pending);
             imageFuture.cancel(false);
-            throw new BridgeException("timeout", "Client did not capture a screenshot in time");
+            throw new BridgeException("render_stalled", "Client did not render a new frame for the screenshot request");
         } catch (InterruptedException exception) {
+            pendingScreenshots.remove(pending);
             Thread.currentThread().interrupt();
             imageFuture.cancel(false);
             throw new BridgeException("interrupted", "Screenshot request was interrupted");
@@ -513,6 +755,7 @@ final class ClientBridgeServer implements AutoCloseable {
             throw new BridgeException("screenshot_failed", "Client could not capture a screenshot");
         }
 
+        NativeImage captured = rendered.image();
         Path destination = screenshotDirectory.resolve(name + ".png").normalize();
         if (!destination.startsWith(screenshotDirectory)) {
             captured.close();
@@ -544,12 +787,47 @@ final class ClientBridgeServer implements AutoCloseable {
         response.addProperty("relativePath", name + ".png");
         response.addProperty("width", width);
         response.addProperty("height", height);
+        response.addProperty("frameSequence", rendered.frameSequence());
+        response.addProperty("capturedAtEpochMs", rendered.capturedAtEpochMs());
+        response.addProperty("windowActive", rendered.windowActive());
+        response.addProperty("nativeWindowFocused", rendered.nativeWindowFocused());
+        response.addProperty("nativeWindowFocusable", rendered.nativeWindowFocusable());
+        response.addProperty("backgroundModeEnabled", Boolean.getBoolean("mineflayer.clientBridge.backgroundMode"));
+        response.addProperty("minFrameSequence", minFrameSequence);
         try {
             response.addProperty("sha256", sha256(destination));
         } catch (IOException exception) {
             throw new BridgeException("screenshot_failed", "Screenshot hash could not be calculated");
         }
         return response;
+    }
+
+    /** Called at GameRenderer.render TAIL after the client GUI and HUD have been drawn. */
+    void onRenderComplete(Minecraft minecraft) {
+        long frameSequence = renderFrameSequence.incrementAndGet();
+        long capturedAtEpochMs = System.currentTimeMillis();
+        lastRenderedAtEpochMs = capturedAtEpochMs;
+        for (PendingScreenshot pending : pendingScreenshots.toArray(PendingScreenshot[]::new)) {
+            if (frameSequence <= pending.minFrameSequence() || !pendingScreenshots.remove(pending)) continue;
+            try {
+                WindowState windowState = windowState(minecraft);
+                Screenshot.takeScreenshot(minecraft.gameRenderer.mainRenderTarget(), image -> {
+                    RenderedScreenshot captured = new RenderedScreenshot(
+                            image,
+                            frameSequence,
+                            capturedAtEpochMs,
+                            minecraft.isWindowActive(),
+                            windowState.nativeWindowFocused(),
+                            windowState.nativeWindowFocusable()
+                    );
+                    if (!pending.future().complete(captured)) {
+                        image.close();
+                    }
+                });
+            } catch (RuntimeException exception) {
+                pending.future().completeExceptionally(exception);
+            }
+        }
     }
 
     private JsonObject quit() {
@@ -783,6 +1061,10 @@ final class ClientBridgeServer implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        PendingScreenshot pending;
+        while ((pending = pendingScreenshots.poll()) != null) {
+            pending.future().completeExceptionally(new IllegalStateException("client bridge closed before the next rendered frame"));
+        }
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.isSameThread()) {
             releaseAllInputs();
@@ -806,6 +1088,45 @@ final class ClientBridgeServer implements AutoCloseable {
             acceptThread.interrupt();
         }
         Arrays.fill(expectedToken, (byte) 0);
+    }
+
+    private static long requireFrameSequence(JsonObject request, String property) throws BridgeException {
+        JsonElement value = request.get(property);
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
+            throw new BridgeException("invalid_argument", property + " must be a non-negative integer");
+        }
+        long sequence;
+        try {
+            sequence = value.getAsLong();
+        } catch (NumberFormatException exception) {
+            throw new BridgeException("invalid_argument", property + " must be a non-negative integer");
+        }
+        if (sequence < 0 || !value.getAsJsonPrimitive().getAsString().equals(Long.toString(sequence))) {
+            throw new BridgeException("invalid_argument", property + " must be a non-negative integer");
+        }
+        return sequence;
+    }
+
+    private record PendingScreenshot(CompletableFuture<RenderedScreenshot> future, long minFrameSequence) { }
+
+    private record RenderedScreenshot(
+            NativeImage image,
+            long frameSequence,
+            long capturedAtEpochMs,
+            boolean windowActive,
+            boolean nativeWindowFocused,
+            boolean nativeWindowFocusable
+    ) { }
+
+    private record WindowState(boolean windowActive, boolean nativeWindowFocused, boolean nativeWindowFocusable, boolean backgroundModeEnabled) {
+        private JsonObject json() {
+            JsonObject result = new JsonObject();
+            result.addProperty("windowActive", windowActive);
+            result.addProperty("nativeWindowFocused", nativeWindowFocused);
+            result.addProperty("nativeWindowFocusable", nativeWindowFocusable);
+            result.addProperty("backgroundModeEnabled", backgroundModeEnabled);
+            return result;
+        }
     }
 
     private enum ControlKey {

@@ -24,11 +24,11 @@ The objective of these tests is to know automatically what works and what doesn'
 
 
 ## Running tests
-You can run tests for Different Minecraft versions using the `-g` flag with npm run mocha_test. For example:
+The default `npm test` runs the offline internal suites and excludes the Vanilla external suite. External server tests fail closed unless `MC_TEST_VERSIONS` explicitly selects one or more of `1.8.8`, `26.3`, `26.4`, and `26.4.1`. The selected version is checked before the test downloads a server JAR, allocates a port, or starts a server.
 
 ```bash
-# Run all tests in all supported versions
-npm run test
+# Run internal suites without starting a Vanilla server
+npm test
 
 # Run internal protocol/plugin tests
 npm run mocha_test -- test/internalTest.js
@@ -36,17 +36,15 @@ npm run mocha_test -- test/internalTest.js
 # Run the focused Java 26.3 protocol 777 suites
 npm run mocha_test -- test/minecraft263Test.js test/minecraft263IntegrationTest.js
 
-# Run the offline Vanilla Java 26.3 integration suite
-npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.3v'
+# Run one approved external version in a POSIX shell
+MC_TEST_VERSIONS=26.4.1 npm run mocha_test -- test/externalTest.js
+```
 
-# Check the Java 26.2 inventory/protocol 776 regression
-npm run mocha_test -- test/externalTest.js --grep 'mineflayer_external 26.2v.*playerInventory'
+In PowerShell, set the version explicitly before starting the external suite:
 
-# Run a specific test in Minecraft 1.20.4
-npm run mocha_test -- -g "mineflayer_external 1.20.4v.*exampleBee"
-
-# Run all tests in just version 1.20.4
-npm run mocha_test -- -g "mineflayer_external 1.20.4v"
+```powershell
+$env:MC_TEST_VERSIONS = '26.4.1'
+npm run mocha_test -- test/externalTest.js
 ```
 
 ### TypeScript declarations
