@@ -675,12 +675,32 @@ class RenderedClientSession extends EventEmitter {
     if (!Number.isSafeInteger(result.width) || result.width < 1 || !Number.isSafeInteger(result.height) || result.height < 1 || !/^[a-f0-9]{64}$/i.test(result.sha256 || '')) {
       throw new Error('bridge screenshot result is missing dimensions or a SHA-256 digest')
     }
+    const screenshotPath = path.join(this.screenshotsDir, result.relativePath)
+    const relativePath = path.relative(this.screenshotsDir, screenshotPath)
+    if (relativePath === '' || relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+      throw new Error('bridge screenshot result escaped the isolated screenshot directory')
+    }
+    const screenshotStat = await fs.promises.lstat(screenshotPath)
+    if (!screenshotStat.isFile() || screenshotStat.isSymbolicLink() || screenshotStat.size > 64 * 1024 * 1024) {
+      throw new Error('bridge screenshot is not a bounded regular file')
+    }
+    const [realScreenshotRoot, realScreenshotPath] = await Promise.all([
+      fs.promises.realpath(this.screenshotsDir),
+      fs.promises.realpath(screenshotPath)
+    ])
+    const realRelativePath = path.relative(realScreenshotRoot, realScreenshotPath)
+    if (realRelativePath === '' || realRelativePath.startsWith('..') || path.isAbsolute(realRelativePath)) {
+      throw new Error('bridge screenshot resolves outside the isolated screenshot directory')
+    }
+    const screenshotBytes = await fs.promises.readFile(screenshotPath)
+    const screenshotSha256 = crypto.createHash('sha256').update(screenshotBytes).digest('hex')
+    if (screenshotSha256 !== result.sha256.toLowerCase()) throw new Error('bridge screenshot SHA-256 does not match the written PNG')
     return {
       relativePath: result.relativePath,
       width: result.width,
       height: result.height,
-      sha256: result.sha256.toLowerCase(),
-      path: path.join(this.screenshotsDir, result.relativePath)
+      sha256: screenshotSha256,
+      path: screenshotPath
     }
   }
 

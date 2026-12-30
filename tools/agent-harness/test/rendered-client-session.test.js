@@ -222,6 +222,7 @@ test('session uses one authenticated JSON line per connection and closes gracefu
     const token = 'B'.repeat(43)
     const calls = []
     let child
+    let session
     const closeOnQuit = true
     const bridge = await startBridgeServer((request, socket) => {
       calls.push(request)
@@ -245,7 +246,15 @@ test('session uses one authenticated JSON line per connection and closes gracefu
       }
       if (request.op === 'mouse') result = { accepted: true, contentWidth: 1280, contentHeight: 720 }
       if (request.op === 'screenshot') {
-        result = { relativePath: `${request.name}.png`, width: 1024, height: 768, sha256: 'a'.repeat(64) }
+        const relativePath = `${request.name}.png`
+        const screenshotBytes = Buffer.from('synthetic screenshot bytes')
+        fs.writeFileSync(path.join(session.screenshotsDir, relativePath), screenshotBytes, { flag: 'wx' })
+        result = {
+          relativePath,
+          width: 1024,
+          height: 768,
+          sha256: crypto.createHash('sha256').update(screenshotBytes).digest('hex')
+        }
       }
       if (request.op === 'status') result.username = `MF${crypto.createHash('sha256').update('case-render-02').digest('hex').slice(0, 10)}`
       socket.end(`${JSON.stringify({ id: request.id, ok: true, result })}\n`)
@@ -253,7 +262,7 @@ test('session uses one authenticated JSON line per connection and closes gracefu
     })
 
     try {
-      const session = await createRenderedClientSession({
+      session = await createRenderedClientSession({
         minecraftRoot: install.minecraftRoot,
         outputRoot: path.join(workspace, 'runs'),
         bridgeJarPath: install.bridgeJarPath,
@@ -291,6 +300,7 @@ test('session uses one authenticated JSON line per connection and closes gracefu
       const screenshot = await session.screenshot({ name: 'first_person_gui' })
       assert.equal(path.basename(screenshot.path), 'first_person_gui.png')
       assert.equal(screenshot.width, 1024)
+      assert.equal(screenshot.sha256, crypto.createHash('sha256').update('synthetic screenshot bytes').digest('hex'))
       const closeResult = await session.close({ timeoutMs: 1000 })
       assert.equal(closeResult.graceful, true)
       assert.equal(closeResult.forced, false)
