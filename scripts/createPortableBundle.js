@@ -4,6 +4,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
+const { assertSubmodulesInitialized } = require('./portableBundleSubmodules')
 
 const repoRoot = path.resolve(__dirname, '..')
 const rc2Root = path.resolve(repoRoot, '..', '..')
@@ -153,6 +154,7 @@ const localDependencies = Object.entries(sourcePackage.dependencies || {})
     const sourceDir = path.resolve(repoRoot, spec.slice('file:'.length))
     const pkg = JSON.parse(fs.readFileSync(path.join(sourceDir, 'package.json'), 'utf8'))
     if (pkg.name !== name) throw new Error(`Dependency name mismatch: ${name} points to ${pkg.name} at ${sourceDir}`)
+    assertSubmodulesInitialized(run('git', ['submodule', 'status', '--recursive'], sourceDir), name)
     for (const [depName, depSpec] of Object.entries(pkg.dependencies || {})) {
       if (typeof depSpec === 'string' && depSpec.startsWith('file:')) {
         throw new Error(`Local package ${name} has an unbundled file dependency ${depName}=${depSpec}`)
