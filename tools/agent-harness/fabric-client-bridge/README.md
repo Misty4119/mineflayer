@@ -21,10 +21,14 @@ The module uses the official Fabric 26.4.1 example template versions:
 
 - Minecraft 26.4.1
 - Fabric Loader 0.20.1
-- Fabric API 0.170.1+26.4.1
 - Fabric Loom 1.20-SNAPSHOT
 - Gradle wrapper 9.9.4
 - Java release 25
+
+The mod has no Fabric API dependency. Its client tick and shutdown hooks use a
+small client-only mixin shipped in this jar. The Gradle check task inspects the
+packaged jar and fails unless metadata dependencies are exactly Fabric Loader,
+Minecraft, and Java, and no Fabric API classes are bundled.
 
 ## Launch properties
 

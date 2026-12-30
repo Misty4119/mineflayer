@@ -27,8 +27,6 @@ dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 
-	// Fabric API. This is technically optional, but you probably want it anyway.
-	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 }
 
 processResources {
@@ -42,6 +40,49 @@ processResources {
 
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 25
+}
+
+def packagedBridgeJar = tasks.named("jar").flatMap { it.archiveFile }
+
+tasks.register("verifyBridgeModDependencies") {
+	dependsOn "jar"
+	inputs.file(packagedBridgeJar)
+
+	doLast {
+		def packagedJar = inputs.files.singleFile
+		def zip = new java.util.zip.ZipFile(packagedJar)
+		try {
+			def metadataEntry = zip.getEntry("fabric.mod.json")
+			if (metadataEntry == null) {
+				throw new GradleException("Packaged bridge jar has no fabric.mod.json")
+			}
+			def metadata = new groovy.json.JsonSlurper().parse(zip.getInputStream(metadataEntry))
+			def requiredDependencyKeys = ["fabricloader", "minecraft", "java"] as Set
+			def actualDependencyKeys = metadata.depends?.keySet()?.collect { it.toString() } as Set
+			if (actualDependencyKeys != requiredDependencyKeys) {
+				throw new GradleException("Bridge mod dependency keys differ from Fabric Loader plus Minecraft and Java: " + actualDependencyKeys)
+			}
+			def mixinConfigPath = "mineflayer_client_bridge.client.mixins.json"
+			def clientMixinDeclared = metadata.mixins?.any { mixin ->
+				mixin instanceof Map && mixin.config == mixinConfigPath && mixin.environment == "client"
+			}
+			if (!clientMixinDeclared || zip.getEntry(mixinConfigPath) == null) {
+				throw new GradleException("Bridge client lifecycle mixin must be registered and packaged")
+			}
+			def bundledFabricApiClass = zip.entries().find { entry ->
+				!entry.directory && entry.name.startsWith("net/fabricmc/fabric/api/")
+			}
+			if (bundledFabricApiClass != null) {
+				throw new GradleException("Bridge jar unexpectedly bundles Fabric API classes")
+			}
+		} finally {
+			zip.close()
+		}
+	}
+}
+
+tasks.named("check") {
+	dependsOn tasks.named("verifyBridgeModDependencies")
 }
 
 java {
