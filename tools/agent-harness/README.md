@@ -141,6 +141,11 @@ The portable bundle includes the bridge and example; after installing its
 bundled package dependencies, invoke the same `--background` command from the
 portable `project` directory.
 
+To build a source-tree portable bundle, initialize any Git submodules in its
+local file dependencies first. `npm run bundle:portable -- <output-directory>`
+checks each dependency's recursive submodule status and stops before packing if
+one is missing or checked out at a different commit.
+
 The runner uses two 1280×720 windowed sessions with GUI scale 3, FOV 70, render distance 4, simulation distance 8, and a 60 FPS cap. FOV 70 is stored in 26.4.1's normalized options codec as `fov:0.0`; writing `fov:70` decodes to 2870 and is rejected. After the bridge becomes ready, its read-only `settings` operation reads the in-memory options and window resolution on Minecraft's client thread; callers can request the same snapshot with `session.settings()`. Session startup checks those values against the requested settings and records the result separately from the isolated `options.txt` observation. This confirms the option values and dimensions exposed by Minecraft, but not rendered visual appearance. It uses separate offline identities, bridge ports, game directories, and screenshot directories. The default capacity estimate reserves 1 GiB of free VRAM and budgets 1.5 GiB per rendered client for this no-shader scene; it records measured CPU, RAM, disk, GPU, and VRAM snapshots before launch and checks that the reserve remains after both clients are online. Use the same fixed settings when comparing runs. Resource-pack lifecycle and custom-asset cases are reported separately and must not be inferred from the chest/HUD scene.
 
 If the installed launcher profile does not have its selected Java 25 runtime locally, add a trusted Java 25 executable path to the JSON config as `"javaPath": "C:\\path\\to\\jdk-25\\bin\\java.exe"`. The runner does not download Java or accept a shell command string.
