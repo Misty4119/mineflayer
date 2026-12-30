@@ -145,6 +145,13 @@ test('stale client capture sidecar is rejected before pixel comparison', async (
     assert.equal(result.passed, false)
     assert.equal(result.reason, 'stale_capture')
     assert.equal(result.capture.freshness, 'stale')
+
+    const invalidMetadataPath = path.join(directory, 'invalid.json')
+    const invalidDiffPath = path.join(directory, 'invalid-diff.png')
+    await fs.writeFile(invalidMetadataPath, '{broken')
+    const invalid = compareRenderedImages({ baselinePath, actualPath, diffPath: invalidDiffPath, metadataPath: invalidMetadataPath })
+    assert.equal(invalid.reason, 'capture_metadata_invalid')
+    assert.ok((await fs.stat(invalidDiffPath)).size > 30)
   })
 })
 

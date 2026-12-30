@@ -407,7 +407,14 @@ function checkFreshness (options, actual, report) {
   }
 
   if (!options.metadataPath) return
-  const metadata = JSON.parse(fs.readFileSync(path.resolve(options.metadataPath), 'utf8'))
+  let metadata
+  try {
+    metadata = JSON.parse(fs.readFileSync(path.resolve(options.metadataPath), 'utf8'))
+  } catch {
+    report.capture = { freshness: 'invalid', reason: 'sidecar is missing or not valid JSON' }
+    report.reason = 'capture_metadata_invalid'
+    return
+  }
   const metadataHash = metadata.sha256 || metadata.imageSha256
   if (typeof metadataHash !== 'string' || metadataHash !== actual.sha256) {
     report.capture = { freshness: 'invalid', reason: 'sidecar SHA-256 does not match the actual PNG' }
