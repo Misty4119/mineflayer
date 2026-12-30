@@ -10,6 +10,7 @@ const { PassThrough } = require('node:stream')
 const test = require('node:test')
 const {
   PROFILE_ID,
+  RenderedClientSession,
   buildLaunchSpec,
   createRenderedClientSession,
   resolveMinecraftRoot,
@@ -156,7 +157,7 @@ test('default Minecraft root uses APPDATA without reading launcher account files
   if (process.env.APPDATA) assert.equal(resolveMinecraftRoot(), path.resolve(process.env.APPDATA, '.minecraft'))
 })
 
-test('request validation bounds operations and accepts only the bridge contract', () => {
+test('request validation bounds operations and accepts only the bridge contract', async () => {
   assert.deepEqual(validateRequest('look', { yaw: 181.5, pitch: -20 }), { yaw: 181.5, pitch: -20 })
   assert.deepEqual(validateRequest('key', { key: 'forward', action: 'press' }), { key: 'forward', action: 'press' })
   assert.deepEqual(validateRequest('mouse', { x: 9, y: 19, button: 'left', action: 'click' }, { width: 10, height: 20 }), { x: 9, y: 19, button: 'left', action: 'click' })
@@ -168,6 +169,15 @@ test('request validation bounds operations and accepts only the bridge contract'
   assert.throws(() => validateRequest('keyboard', { key: 'A', action: 'press' }), /keyboard key/)
   assert.throws(() => validateRequest('screenshot', { name: '../private' }), /safe/)
   assert.throws(() => validateRequest('connect', {}), /unsupported bridge operation/)
+
+  const mismatch = {
+    clientId: 'client-a',
+    username: 'MF0123456789',
+    resolution: { width: 1280, height: 720 },
+    async _enqueue () { return { clientId: 'client-a', username: 'MF0123456789', contentWidth: 640, contentHeight: 360 } }
+  }
+  await assert.rejects(RenderedClientSession.prototype.status.call(mismatch), /dimensions do not match/)
+  await assert.rejects(RenderedClientSession.prototype.mouse.call(mismatch, { x: 0, y: 0, button: 'left', action: 'click' }), /dimensions do not match/)
 })
 
 test('launch spec uses only local 26.4.1-Fabric artifacts and safe offline arguments', async () => {
@@ -227,10 +237,13 @@ test('session uses one authenticated JSON line per connection and closes gracefu
           position: { x: 0, y: 0, z: 0 },
           yaw: 0,
           pitch: 0,
+          contentWidth: 1280,
+          contentHeight: 720,
           screen: null,
           target: null
         }
       }
+      if (request.op === 'mouse') result = { accepted: true, contentWidth: 1280, contentHeight: 720 }
       if (request.op === 'screenshot') {
         result = { relativePath: `${request.name}.png`, width: 1024, height: 768, sha256: 'a'.repeat(64) }
       }
@@ -268,7 +281,8 @@ test('session uses one authenticated JSON line per connection and closes gracefu
       await session.look({ yaw: 90, pitch: -15 })
       await session.key({ key: 'forward', action: 'press' })
       await session.key({ key: 'forward', action: 'release' })
-      await session.mouse({ x: 512, y: 384, button: 'none', action: 'move' })
+      const mouseResult = await session.mouse({ x: 512, y: 384, button: 'none', action: 'move' })
+      assert.equal(mouseResult.contentWidth, 1280)
       await session.mouse({ x: 512, y: 384, button: 'left', action: 'click' })
       await session.keyboard({ key: 'ENTER', action: 'tap' })
       await session.interact()

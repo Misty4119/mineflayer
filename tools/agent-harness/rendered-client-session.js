@@ -646,12 +646,22 @@ class RenderedClientSession extends EventEmitter {
   async status () {
     const result = await this._enqueue('status', {})
     if (result.clientId !== this.clientId || result.username !== this.username) throw new Error('bridge status identity does not match this isolated client')
+    if (result.contentWidth !== this.resolution.width || result.contentHeight !== this.resolution.height) {
+      throw new Error('bridge content dimensions do not match this client resolution')
+    }
     return result
   }
 
   async look ({ yaw, pitch } = {}) { return await this._enqueue('look', { yaw, pitch }) }
   async key ({ key, action } = {}) { return await this._enqueue('key', { key, action }) }
-  async mouse ({ x, y, button, action } = {}) { return await this._enqueue('mouse', { x, y, button, action }) }
+  async mouse ({ x, y, button, action } = {}) {
+    const result = await this._enqueue('mouse', { x, y, button, action })
+    if (result.contentWidth !== this.resolution.width || result.contentHeight !== this.resolution.height) {
+      throw new Error('bridge mouse content dimensions do not match this client resolution')
+    }
+    return result
+  }
+
   async keyboard ({ key, action } = {}) { return await this._enqueue('keyboard', { key, action }) }
   async interact () { return await this._enqueue('interact', {}) }
   async attack () { return await this._enqueue('attack', {}) }
